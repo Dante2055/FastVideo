@@ -267,7 +267,7 @@ object BrowserSheets {
                     iconTint = "#2563EB",
                     iconBg = "#DBEAFE",
                     title = "流式直写封装",
-                    subtitle = "开启后实时写入 MP4，下完即成片且最省存储；关闭则全量暂存分片，强退或断网 100% 保留断点",
+                    subtitle = "默认开启：实时写入 MP4，下完即成片且最省存储；关闭则全量暂存分片，强退或断网 100% 保留断点",
                     checked = DownloadRepository.isStreamDirectMuxEnabled()
                 ) { enabled ->
                     DownloadRepository.setStreamDirectMuxEnabled(enabled)

@@ -31,6 +31,9 @@ object DownloadRepository {
         if (!prefs.getBoolean("adblock_reset_v120", false)) {
             prefs.edit().putBoolean("adblock_enabled", true).putBoolean("adblock_reset_v120", true).apply()
         }
+        if (!prefs.getBoolean("stream_direct_default_v132", false)) {
+            prefs.edit().putBoolean("stream_direct_mux", true).putBoolean("stream_direct_default_v132", true).apply()
+        }
         com.jinbit.fastvideo.sniffer.AdBlocker.enabled = prefs.getBoolean("adblock_enabled", true)
         loadTasks()
     }
@@ -40,7 +43,7 @@ object DownloadRepository {
         prefs.edit().putBoolean("adblock_enabled", enabled).apply()
     }
 
-    fun isStreamDirectMuxEnabled(): Boolean = prefs.getBoolean("stream_direct_mux", false)
+    fun isStreamDirectMuxEnabled(): Boolean = prefs.getBoolean("stream_direct_mux", true)
 
     fun setStreamDirectMuxEnabled(enabled: Boolean) {
         prefs.edit().putBoolean("stream_direct_mux", enabled).apply()
