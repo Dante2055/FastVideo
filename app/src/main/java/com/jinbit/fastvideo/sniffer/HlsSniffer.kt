@@ -1,0 +1,817 @@
+package com.jinbit.fastvideo.sniffer
+
+import android.net.Uri
+import android.webkit.CookieManager
+import com.jinbit.fastvideo.download.DownloadRepository
+import com.jinbit.fastvideo.model.MediaVariant
+import com.jinbit.fastvideo.model.SniffedMediaGroup
+import com.jinbit.fastvideo.net.HttpClients
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.launch
+import okhttp3.Request
+import org.json.JSONObject
+import java.net.URI
+import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
+
+class HlsSniffer(
+    private val onGroupsUpdated: (List<SniffedMediaGroup>, SniffedMediaGroup?) -> Unit
+) {
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val seenUrls = ConcurrentHashMap.newKeySet<String>()
+    private val seenCctvPids = ConcurrentHashMap.newKeySet<String>()
+    private val groups = ArrayList<SniffedMediaGroup>()
+
+    @Volatile
+    private var activePageUrl: String = ""
+
+    @Volatile
+    private var activePageTitle: String = ""
+
+    @Volatile
+    private var activeThumbUrl: String? = null
+
+    fun onPageReset(newUrl: String) {
+        if (newUrl.isBlank()) return
+        val newKey = basePageKey(newUrl)
+        val oldKey = basePageKey(activePageUrl)
+        if (newKey != oldKey) {
+            seenUrls.clear()
+            seenCctvPids.clear()
+            synchronized(groups) {
+                groups.clear()
+            }
+            activePageUrl = newUrl
+            activePageTitle = ""
+            activeThumbUrl = null
+            onGroupsUpdated(emptyList(), null)
+        }
+    }
+
+    fun updatePageMetadata(pageUrl: String, title: String?, thumbUrl: String? = null) {
+        if (pageUrl.isNotBlank()) activePageUrl = pageUrl
+        if (!thumbUrl.isNullOrBlank()) {
+            activeThumbUrl = thumbUrl
+        }
+        val cleanTitle = cleanWebTitle(title)
+        var changed = false
+        synchronized(groups) {
+            for (g in groups) {
+                if (cleanTitle.isNotBlank() &&
+                    (g.pageTitle.isBlank() || g.pageTitle.startsWith("http") || g.pageTitle.startsWith("网页视频"))
+                ) {
+                    g.pageTitle = cleanTitle
+                    if (g.customTitle.isBlank() || g.customTitle.startsWith("网页视频")) {
+                        g.customTitle = cleanTitle
+                    }
+                    changed = true
+                }
+                if (g.thumbnailUrl.isNullOrBlank() && !activeThumbUrl.isNullOrBlank()) {
+                    g.thumbnailUrl = activeThumbUrl
+                    changed = true
+                }
+            }
+        }
+        if (cleanTitle.isNotBlank()) {
+            activePageTitle = cleanTitle
+        }
+        if (changed) notifyChanged(null)
+    }
+
+    fun getGroups(): List<SniffedMediaGroup> = synchronized(groups) { groups.toList() }
+
+    /**
+     * Resolves CNTV / v.cctv.com 32-hex video GUID directly via official getHttpVideoInfo.do API
+     * into 100% unencrypted standard H.264/AAC HLS variants (avoiding h5e/enc2 WASM-scrambled green mosaic!).
+     */
+    fun inspectCctvPid(pid: String, pageUrl: String, pageTitle: String?) {
+        val cleanPid = pid.trim().lowercase()
+        if (!Regex("^[0-9a-f]{32}$").matches(cleanPid)) return
+        if (!seenCctvPids.add(cleanPid)) return
+
+        val effPageUrl = pageUrl.ifBlank { activePageUrl }
+        val headers = buildMediaHeaders("https://vdn.apps.cntv.cn/", effPageUrl, null)
+        scope.launch {
+            try {
+                resolveCctvVideoInfo(cleanPid, effPageUrl, cleanWebTitle(pageTitle), headers)
+            } catch (_: Exception) {
+                seenCctvPids.remove(cleanPid)
+            }
+        }
+    }
+
+    fun inspectCandidateUrl(
+        candidateUrl: String,
+        pageUrl: String,
+        pageTitle: String?,
+        requestHeaders: Map<String, String>?
+    ) {
+        if (candidateUrl.isBlank() || AdBlocker.isAdUrl(candidateUrl)) return
+        val lower = candidateUrl.lowercase()
+
+        // 1. Intercept CCTV getHttpVideoInfo.do?pid=<32hex> directly!
+        if (lower.contains("gethttpvideoinfo.do")) {
+            val pid = Regex("[?&]pid=([0-9a-fA-F]{32})").find(candidateUrl)?.groupValues?.get(1)
+            if (!pid.isNullOrBlank()) {
+                inspectCctvPid(pid, pageUrl, pageTitle)
+            }
+            return
+        }
+
+        // 2. Intercept CCTV scrambled HLS (/asp/h5e/hls/, /asp/enc/hls/, /asp/enc2/hls/, /asp/hlsaudio/) -> convert to clean unencrypted PID!
+        val cctvGuidMatch = Regex("/asp/(?:h5e|enc|enc2|hlsaudio|hls)/(?:hls/)?(?:main|\\d+)/[^?#]*/([0-9a-fA-F]{32})/").find(candidateUrl)
+        if (cctvGuidMatch != null) {
+            inspectCctvPid(cctvGuidMatch.groupValues[1], pageUrl, pageTitle)
+            return
+        }
+
+        val isM3u8 = lower.contains(".m3u8")
+        val isDirectVideo = !isM3u8 && Regex("\\.(mp4|mkv|webm|mov)(\\?.*)?$").containsMatchIn(lower)
+        if (!isM3u8 && !isDirectVideo) return
+
+        if (lower.contains("/preview.mp4") || (lower.contains("preview") && lower.endsWith(".mp4") && lower.contains("thumb"))) {
+            return
+        }
+
+        val canonical = candidateUrl.substringBefore('#')
+        if (!seenUrls.add(canonical)) return
+
+        val effPageUrl = pageUrl.ifBlank { activePageUrl }
+        val headers = buildMediaHeaders(canonical, effPageUrl, requestHeaders)
+        val initialTitle = cleanWebTitle(pageTitle).ifBlank { activePageTitle }
+
+        scope.launch {
+            try {
+                if (isM3u8) {
+                    parseHlsUrl(canonical, effPageUrl, initialTitle, headers)
+                } else {
+                    parseDirectVideoUrl(canonical, effPageUrl, initialTitle, headers)
+                }
+            } catch (_: Exception) {
+                seenUrls.remove(canonical)
+            }
+        }
+    }
+
+    private suspend fun resolveCctvVideoInfo(
+        pid: String,
+        pageUrl: String,
+        initialTitle: String,
+        headers: Map<String, String>
+    ) {
+        val apiUrl = "https://vdn.apps.cntv.cn/api/getHttpVideoInfo.do?pid=$pid"
+        val jsonText = fetchText(apiUrl, headers) ?: return
+        val obj = JSONObject(jsonText)
+        val apiTitle = cleanWebTitle(obj.optString("title"))
+        val coverImg = obj.optString("image").takeIf { it.startsWith("http") } ?: activeThumbUrl
+        val videoObj = obj.optJSONObject("video")
+        val totalLenSec = videoObj?.optString("totalLength")?.toDoubleOrNull()?.toLong() ?: 0L
+
+        val hlsUrl = obj.optString("hls_url")
+        // Extract subpath like 0303000a/3/default/<pid> from hls_url
+        val subPath = Regex("/asp/hls/main/([^?]+?)/main\\.m3u8").find(hlsUrl)?.groupValues?.get(1)
+            ?: "0303000a/3/default/$pid"
+
+        // Standard unencrypted CNTV CDN hosts (verified clean H.264 + AAC, zero WASM scrambling)
+        val cdnBase = if (hlsUrl.startsWith("https://newcntv.qcloudcdn.com")) {
+            "https://newcntv.qcloudcdn.com/asp/hls"
+        } else {
+            "https://newcntv.qcloudcdn.com/asp/hls"
+        }
+
+        data class CctvTier(val code: String, val label: String, val height: Int, val kbps: Long)
+        val tiers = listOf(
+            CctvTier("2000", "720P 超清", 720, 2048_000L),
+            CctvTier("1200", "540P 高清", 540, 1228_800L),
+            CctvTier("850", "360P 标清", 360, 870_400L),
+            CctvTier("450", "270P 流畅", 270, 460_800L)
+        )
+
+        var resolvedDur = totalLenSec
+        val validVariants = kotlinx.coroutines.coroutineScope {
+            tiers.map { tier ->
+                async {
+                    val u1 = "$cdnBase/${tier.code}/$subPath/${tier.code}.m3u8"
+                    val u2 = "https://hls.cntv.lxdns.com/asp/hls/${tier.code}/$subPath/${tier.code}.m3u8"
+                    val chosenUrl = when {
+                        probeMediaPlaylist(u1, headers)?.also { if (resolvedDur <= 0L && it.durationSec > 0L) resolvedDur = it.durationSec } != null -> u1
+                        probeMediaPlaylist(u2, headers)?.also { if (resolvedDur <= 0L && it.durationSec > 0L) resolvedDur = it.durationSec } != null -> u2
+                        else -> null
+                    }
+                    if (chosenUrl != null) {
+                        seenUrls.add(chosenUrl)
+                        val est = if (resolvedDur > 0L) (tier.kbps * resolvedDur) / 8L else 0L
+                        MediaVariant(
+                            label = tier.label,
+                            height = tier.height,
+                            bandwidth = tier.kbps,
+                            estimatedBytes = est,
+                            url = chosenUrl,
+                            isHls = true
+                        )
+                    } else null
+                }
+            }.awaitAll().filterNotNull()
+        }
+
+        if (validVariants.isEmpty()) return
+        val finalVariants = if (resolvedDur > 0L) {
+            validVariants.map { v ->
+                if (v.estimatedBytes > 0L) v else v.copy(estimatedBytes = (v.bandwidth * resolvedDur) / 8L)
+            }
+        } else validVariants
+
+        val finalTitle = apiTitle.ifBlank { initialTitle }.ifBlank { activePageTitle }.ifBlank { "央视网视频_$pid" }
+        val group = SniffedMediaGroup(
+            id = UUID.randomUUID().toString(),
+            pageUrl = pageUrl,
+            pageTitle = finalTitle,
+            customTitle = finalTitle,
+            durationSec = resolvedDur,
+            thumbnailUrl = coverImg,
+            variants = finalVariants.toMutableList(),
+            headers = headers
+        )
+        synchronized(groups) {
+            groups.removeAll { basePageKey(it.pageUrl) == basePageKey(pageUrl) }
+            groups.add(0, group)
+            sortAndPruneGroupsLocked()
+        }
+        notifyChanged(group)
+    }
+
+    private suspend fun parseHlsUrl(
+        url: String,
+        pageUrl: String,
+        initialTitle: String,
+        headers: Map<String, String>
+    ) {
+        val text = fetchText(url, headers) ?: return
+        if (!text.contains("#EXTM3U")) return
+
+        if (text.contains("#EXT-X-STREAM-INF")) {
+            val rawVariants = parseMasterPlaylist(url, text)
+            if (rawVariants.isEmpty()) return
+
+            rawVariants.forEach { seenUrls.add(it.url.substringBefore('#')) }
+
+            val probeVariant = rawVariants.first()
+            val mediaInfo = probeMediaPlaylist(probeVariant.url, headers)
+            if (mediaInfo != null && isLiveCamSlidingStream(mediaInfo, pageUrl)) {
+                return
+            }
+            val durationSec = mediaInfo?.durationSec ?: 0L
+
+            val enriched = kotlinx.coroutines.coroutineScope {
+                rawVariants.map { v ->
+                    async {
+                        val estBytes = when {
+                            v.bandwidth > 0L && durationSec > 0L -> (v.bandwidth * durationSec) / 8L
+                            else -> probeVariantEstimatedBytes(v.url, headers)
+                        }
+                        v.copy(estimatedBytes = estBytes)
+                    }
+                }.awaitAll()
+            }.sortedWith(compareByDescending<MediaVariant> { it.height }.thenByDescending { it.bandwidth })
+
+            val title = initialTitle.ifBlank { activePageTitle }.ifBlank { guessTitleFromUrl(pageUrl.ifBlank { url }) }
+            val group = SniffedMediaGroup(
+                id = UUID.randomUUID().toString(),
+                pageUrl = pageUrl,
+                pageTitle = title,
+                customTitle = title,
+                durationSec = durationSec,
+                thumbnailUrl = activeThumbUrl,
+                variants = enriched.toMutableList(),
+                headers = headers
+            )
+            addOrMergeGroup(group)
+        } else if (text.contains("#EXTINF")) {
+            val info = parseMediaPlaylistStats(url, text)
+            if (isLiveCamSlidingStream(info, pageUrl)) return
+            if (DownloadRepository.isShortClipFilterEnabled() && info.durationSec in 1L..15L && hasFeatureVideo()) return
+
+            val sampleBytes = if (info.sampleSegUrl != null && info.segCount > 0) {
+                val oneSegLen = fetchContentLength(info.sampleSegUrl, headers)
+                if (oneSegLen > 0L) oneSegLen * info.segCount else 0L
+            } else 0L
+
+            val resHeight = inferHeightFromUrl(url)
+            val label = if (resHeight > 0) "${resHeight}P" else "高清 HLS"
+            val variant = MediaVariant(
+                label = label,
+                height = if (resHeight > 0) resHeight else 720,
+                bandwidth = 0L,
+                estimatedBytes = sampleBytes,
+                url = url,
+                isHls = true
+            )
+            val title = initialTitle.ifBlank { activePageTitle }.ifBlank { guessTitleFromUrl(pageUrl.ifBlank { url }) }
+            addVariantToMatchingGroupOrCreate(pageUrl, title, info.durationSec, variant, headers)
+        }
+    }
+
+    private fun parseDirectVideoUrl(
+        url: String,
+        pageUrl: String,
+        initialTitle: String,
+        headers: Map<String, String>
+    ) {
+        val (len, probedDurSec) = probeDirectMp4Info(url, headers)
+        if (len in 1..600_000L) return
+        if (DownloadRepository.isShortClipFilterEnabled() &&
+            (probedDurSec in 1L..15L || (probedDurSec <= 0L && len in 1L until (2L * 1024L * 1024L))) &&
+            hasFeatureVideo()
+        ) {
+            return
+        }
+
+        val h = inferHeightFromUrl(url)
+        val label = if (h > 0) "${h}P" else "MP4 直链"
+        val variant = MediaVariant(
+            label = label,
+            height = if (h > 0) h else 720,
+            bandwidth = if (probedDurSec > 0L && len > 0L) (len * 8L) / probedDurSec else 0L,
+            estimatedBytes = len,
+            url = url,
+            isHls = false
+        )
+        val title = initialTitle.ifBlank { activePageTitle }.ifBlank { guessTitleFromUrl(url) }
+        addVariantToMatchingGroupOrCreate(pageUrl, title, probedDurSec, variant, headers)
+    }
+
+    private fun hasFeatureVideo(): Boolean = synchronized(groups) {
+        groups.any { it.isFeatureLength }
+    }
+
+    private fun sortAndPruneGroupsLocked() {
+        if (DownloadRepository.isShortClipFilterEnabled() && groups.any { it.isFeatureLength }) {
+            groups.removeAll { it.isShortNoiseClip }
+        }
+        groups.sortWith(
+            compareByDescending<SniffedMediaGroup> { it.effectiveDurationSec }
+                .thenByDescending { it.maxHeight }
+                .thenByDescending { it.variants.size }
+                .thenByDescending { it.maxEstimatedBytes }
+                .thenByDescending { it.createdAt }
+        )
+    }
+
+    private fun addOrMergeGroup(newGroup: SniffedMediaGroup) {
+        var addedGroup: SniffedMediaGroup? = newGroup
+        synchronized(groups) {
+            if (DownloadRepository.isShortClipFilterEnabled() && newGroup.isShortNoiseClip && groups.any { it.isFeatureLength }) {
+                return
+            }
+            val newChildPaths = newGroup.variants.mapTo(HashSet()) { it.url.substringBefore('?') }
+            val existing = groups.firstOrNull { g ->
+                g.variants.any { it.url.substringBefore('?') in newChildPaths } ||
+                    (basePageKey(g.pageUrl) == basePageKey(newGroup.pageUrl) &&
+                        g.variants.size <= 1 &&
+                        (g.durationSec <= 0L || (newGroup.durationSec > 0L && kotlin.math.abs(g.durationSec - newGroup.durationSec) <= 3L)))
+            }
+            if (existing != null && newGroup.variants.size > 1) {
+                existing.variants.clear()
+                existing.variants.addAll(newGroup.variants)
+                if (newGroup.durationSec > 0) existing.durationSec = newGroup.durationSec
+                if (!newGroup.thumbnailUrl.isNullOrBlank()) existing.thumbnailUrl = newGroup.thumbnailUrl
+                if (newGroup.pageTitle.isNotBlank()) {
+                    existing.pageTitle = newGroup.pageTitle
+                    existing.customTitle = newGroup.customTitle
+                }
+                addedGroup = existing
+            } else {
+                groups.add(newGroup)
+            }
+            sortAndPruneGroupsLocked()
+            if (addedGroup != null && groups.none { it.id == addedGroup!!.id }) {
+                addedGroup = null
+            }
+        }
+        notifyChanged(addedGroup)
+    }
+
+    private fun addVariantToMatchingGroupOrCreate(
+        pageUrl: String,
+        title: String,
+        durationSec: Long,
+        variant: MediaVariant,
+        headers: Map<String, String>
+    ) {
+        var target: SniffedMediaGroup?
+        synchronized(groups) {
+            val existing = groups.firstOrNull { g ->
+                g.variants.any { it.url.substringBefore('?') == variant.url.substringBefore('?') } ||
+                    (basePageKey(g.pageUrl) == basePageKey(pageUrl) &&
+                        durationSec > 0 &&
+                        g.durationSec > 0 &&
+                        kotlin.math.abs(g.durationSec - durationSec) <= 3)
+            }
+            if (existing != null) {
+                if (existing.variants.none { it.label == variant.label || it.url == variant.url }) {
+                    existing.variants.add(variant)
+                    existing.variants.sortWith(compareByDescending<MediaVariant> { it.height }.thenByDescending { it.bandwidth })
+                }
+                if (existing.durationSec <= 0L && durationSec > 0L) existing.durationSec = durationSec
+                if (existing.thumbnailUrl.isNullOrBlank() && !activeThumbUrl.isNullOrBlank()) {
+                    existing.thumbnailUrl = activeThumbUrl
+                }
+                target = existing
+            } else {
+                val g = SniffedMediaGroup(
+                    id = UUID.randomUUID().toString(),
+                    pageUrl = pageUrl,
+                    pageTitle = title,
+                    customTitle = title,
+                    durationSec = durationSec,
+                    thumbnailUrl = activeThumbUrl,
+                    variants = mutableListOf(variant),
+                    headers = headers
+                )
+                if (DownloadRepository.isShortClipFilterEnabled() && g.isShortNoiseClip && groups.any { it.isFeatureLength }) {
+                    return
+                }
+                groups.add(g)
+                target = g
+            }
+            sortAndPruneGroupsLocked()
+            if (target != null && groups.none { it.id == target!!.id }) {
+                target = null
+            }
+        }
+        notifyChanged(target)
+    }
+
+    private fun notifyChanged(latest: SniffedMediaGroup?) {
+        val snapshot = getGroups()
+        onGroupsUpdated(snapshot, latest)
+    }
+
+    private fun parseMasterPlaylist(masterUrl: String, text: String): List<MediaVariant> {
+        data class RawItem(val baseLabel: String, val height: Int, val bw: Long, val url: String)
+        val lines = text.lines().map { it.trim() }
+        val rawItems = ArrayList<RawItem>()
+        val seenUrlsLocal = HashSet<String>()
+        var i = 0
+        while (i < lines.size) {
+            val line = lines[i]
+            if (line.startsWith("#EXT-X-STREAM-INF:")) {
+                val attrs = line.removePrefix("#EXT-X-STREAM-INF:")
+                val bw = Regex("AVERAGE-BANDWIDTH=(\\d+)").find(attrs)?.groupValues?.get(1)?.toLongOrNull()
+                    ?: Regex("BANDWIDTH=(\\d+)").find(attrs)?.groupValues?.get(1)?.toLongOrNull()
+                    ?: 0L
+                val resMatch = Regex("RESOLUTION=(\\d+)x(\\d+)").find(attrs)
+                val w = resMatch?.groupValues?.get(1)?.toIntOrNull() ?: 0
+                val h = resMatch?.groupValues?.get(2)?.toIntOrNull() ?: 0
+                val nameAttr = Regex("NAME=\"([^\"]+)\"").find(attrs)?.groupValues?.get(1)
+
+                var nextIdx = i + 1
+                while (nextIdx < lines.size && (lines[nextIdx].isEmpty() || lines[nextIdx].startsWith("#"))) {
+                    nextIdx++
+                }
+                if (nextIdx < lines.size) {
+                    val childUrl = resolveUrl(masterUrl, lines[nextIdx])
+                    if (seenUrlsLocal.add(childUrl)) {
+                        val shortSide = if (w > 0 && h > 0) minOf(w, h) else h
+                        val inferredH = inferHeightFromUrl(childUrl)
+                        val heightVal = when {
+                            shortSide > 0 -> shortSide
+                            inferredH > 0 -> inferredH
+                            else -> 720
+                        }
+                        val baseLabel = when {
+                            !nameAttr.isNullOrBlank() && nameAttr.endsWith("p", true) -> nameAttr.uppercase()
+                            shortSide > 0 -> "${shortSide}P"
+                            inferredH > 0 -> "${inferredH}P"
+                            else -> "源画质"
+                        }
+                        rawItems.add(RawItem(baseLabel, heightVal, bw, childUrl))
+                    }
+                    i = nextIdx
+                }
+            }
+            i++
+        }
+
+        // Sort highest resolution & highest bitrate FIRST so we never drop the best stream!
+        val sorted = rawItems.sortedWith(compareByDescending<RawItem> { it.height }.thenByDescending { it.bw })
+        val labelCounts = sorted.groupingBy { it.baseLabel }.eachCount()
+        val labelRank = HashMap<String, Int>()
+
+        return sorted.map { item ->
+            val totalSame = labelCounts[item.baseLabel] ?: 1
+            val finalLabel = if (totalSame <= 1) {
+                item.baseLabel
+            } else {
+                val rank = (labelRank[item.baseLabel] ?: 0) + 1
+                labelRank[item.baseLabel] = rank
+                when {
+                    rank == 1 -> "${item.baseLabel} 超清"
+                    rank == 2 && totalSame >= 3 -> "${item.baseLabel} 高清"
+                    rank == 2 -> item.baseLabel
+                    rank == 3 && totalSame >= 4 -> "${item.baseLabel} 标清"
+                    else -> "${item.baseLabel} 流畅"
+                }
+            }
+            MediaVariant(
+                label = finalLabel,
+                height = item.height,
+                bandwidth = item.bw,
+                estimatedBytes = 0L,
+                url = item.url,
+                isHls = true
+            )
+        }
+    }
+
+    private data class MediaPlaylistStats(
+        val durationSec: Long,
+        val segCount: Int,
+        val sampleSegUrl: String?,
+        val hasEndList: Boolean,
+        val mediaSequence: Long
+    )
+
+    private fun isLiveCamSlidingStream(stats: MediaPlaylistStats, pageUrl: String): Boolean {
+        if (stats.hasEndList) return false
+        val p = pageUrl.lowercase()
+        if (p.contains("cctv.com") || p.contains("cntv.cn") || p.contains("bilibili.com") || p.contains("youtube.com")) {
+            return false
+        }
+        // Live cam widget playlists have NO #EXT-X-ENDLIST and only a few short rolling chunks (e.g. 3 x 2s = 00:06)!
+        return stats.segCount in 1..15 && stats.durationSec in 1L..45L
+    }
+
+    private fun probeMediaPlaylist(playlistUrl: String, headers: Map<String, String>): MediaPlaylistStats? {
+        val text = fetchText(playlistUrl, headers) ?: return null
+        if (!text.contains("#EXTINF")) return null
+        return parseMediaPlaylistStats(playlistUrl, text)
+    }
+
+    private fun probeVariantEstimatedBytes(playlistUrl: String, headers: Map<String, String>): Long {
+        val stats = probeMediaPlaylist(playlistUrl, headers) ?: return 0L
+        val sample = stats.sampleSegUrl ?: return 0L
+        if (stats.segCount <= 0) return 0L
+        val segLen = fetchContentLength(sample, headers)
+        return if (segLen > 0L) segLen * stats.segCount else 0L
+    }
+
+    private fun parseMediaPlaylistStats(playlistUrl: String, text: String): MediaPlaylistStats {
+        var totalDur = 0.0
+        var hasEnd = false
+        var seq = 0L
+        val segUrls = ArrayList<String>()
+        for (raw in text.lineSequence()) {
+            val line = raw.trim()
+            if (line.isEmpty()) continue
+            when {
+                line.startsWith("#EXT-X-ENDLIST") -> hasEnd = true
+                line.startsWith("#EXT-X-MEDIA-SEQUENCE:") -> {
+                    seq = line.substringAfter(':').trim().toLongOrNull() ?: 0L
+                }
+                line.startsWith("#EXTINF:") -> {
+                    val num = line.removePrefix("#EXTINF:").substringBefore(',').trim().toDoubleOrNull() ?: 0.0
+                    totalDur += num
+                }
+                !line.startsWith("#") -> {
+                    segUrls.add(resolveUrl(playlistUrl, line))
+                }
+            }
+        }
+        val midSeg = if (segUrls.isNotEmpty()) segUrls[segUrls.size / 2] else null
+        return MediaPlaylistStats(
+            durationSec = totalDur.toLong(),
+            segCount = segUrls.size,
+            sampleSegUrl = midSeg,
+            hasEndList = hasEnd,
+            mediaSequence = seq
+        )
+    }
+
+    private fun fetchText(url: String, headers: Map<String, String>): String? {
+        val reqBuilder = Request.Builder().url(url).get()
+        HttpClients.applyHeaders(reqBuilder, headers, url)
+        HttpClients.shared.newCall(reqBuilder.build()).execute().use { resp ->
+            if (!resp.isSuccessful) return null
+            return resp.body?.string()
+        }
+    }
+
+    /**
+     * Fetches total byte length AND attempts to parse ISO-BMFF `moov/mvhd` duration from the first 64 KB
+     * in a single lightweight Range request (with HEAD fallback).
+     */
+    private fun probeDirectMp4Info(url: String, headers: Map<String, String>): Pair<Long, Long> {
+        var totalLen = 0L
+        var durationSec = 0L
+        try {
+            val rangeReq = Request.Builder().url(url).get()
+            HttpClients.applyHeaders(rangeReq, headers, url)
+            rangeReq.header("Range", "bytes=0-65535")
+            HttpClients.shared.newCall(rangeReq.build()).execute().use { resp ->
+                if (resp.isSuccessful || resp.code == 206) {
+                    val cr = resp.header("Content-Range")
+                    val crTotal = cr?.substringAfter('/', "")?.trim()?.toLongOrNull() ?: -1L
+                    val cl = resp.header("Content-Length")?.trim()?.toLongOrNull() ?: -1L
+                    totalLen = when {
+                        crTotal > 0L -> crTotal
+                        resp.code == 200 && cl > 0L -> cl
+                        else -> 0L
+                    }
+                    val ins = resp.body?.byteStream()
+                    if (ins != null) {
+                        val buf = ByteArray(65536)
+                        var readTotal = 0
+                        while (readTotal < buf.size) {
+                            val r = ins.read(buf, readTotal, buf.size - readTotal)
+                            if (r <= 0) break
+                            readTotal += r
+                        }
+                        if (readTotal >= 32) {
+                            durationSec = parseMp4MvhdDurationSec(buf, readTotal)
+                        }
+                    }
+                }
+            }
+        } catch (_: Exception) {
+        }
+        if (totalLen <= 0L) {
+            totalLen = fetchContentLength(url, headers)
+        }
+        return totalLen to durationSec
+    }
+
+    private fun parseMp4MvhdDurationSec(buf: ByteArray, limit: Int): Long {
+        fun u32(off: Int): Long {
+            return ((buf[off].toLong() and 0xFFL) shl 24) or
+                ((buf[off + 1].toLong() and 0xFFL) shl 16) or
+                ((buf[off + 2].toLong() and 0xFFL) shl 8) or
+                (buf[off + 3].toLong() and 0xFFL)
+        }
+        fun u64(off: Int): Long {
+            return (u32(off) shl 32) or u32(off + 4)
+        }
+        fun boxType(off: Int): String {
+            return String(buf, off, 4, Charsets.ISO_8859_1)
+        }
+
+        var pos = 0
+        while (pos + 8 <= limit) {
+            val rawSize = u32(pos)
+            val type = boxType(pos + 4)
+            val headerLen: Int
+            val boxSize: Long
+            if (rawSize == 1L) {
+                if (pos + 16 > limit) break
+                headerLen = 16
+                boxSize = u64(pos + 8)
+            } else {
+                headerLen = 8
+                boxSize = rawSize
+            }
+            if (type == "moov") {
+                var child = pos + headerLen
+                val moovEnd = if (boxSize > headerLen) minOf(limit.toLong(), pos + boxSize).toInt() else limit
+                while (child + 8 <= moovEnd) {
+                    val cRaw = u32(child)
+                    val cType = boxType(child + 4)
+                    val cHdr = if (cRaw == 1L) 16 else 8
+                    val cSize = if (cRaw == 1L) {
+                        if (child + 16 > moovEnd) break
+                        u64(child + 8)
+                    } else cRaw
+                    if (cType == "mvhd") {
+                        val body = child + cHdr
+                        if (body + 20 > limit) return 0L
+                        val ver = buf[body].toInt() and 0xFF
+                        return if (ver == 1) {
+                            if (body + 32 > limit) return 0L
+                            val scale = u32(body + 20)
+                            val dur = u64(body + 24)
+                            if (scale > 0L && dur > 0L) dur / scale else 0L
+                        } else {
+                            val scale = u32(body + 12)
+                            val dur = u32(body + 16)
+                            if (scale > 0L && dur in 1L until 0xFFFFFFFFL) dur / scale else 0L
+                        }
+                    }
+                    if (cSize < cHdr) break
+                    child = (child + cSize).toInt()
+                }
+                return 0L
+            }
+            if (boxSize < headerLen || pos + boxSize > limit) break
+            pos = (pos + boxSize).toInt()
+        }
+        return 0L
+    }
+
+    private fun fetchContentLength(url: String, headers: Map<String, String>): Long {
+        try {
+            val headReq = Request.Builder().url(url).head()
+            HttpClients.applyHeaders(headReq, headers, url)
+            HttpClients.shared.newCall(headReq.build()).execute().use { resp ->
+                val cl = resp.header("Content-Length")?.toLongOrNull() ?: -1L
+                if (resp.isSuccessful && cl > 0L) return cl
+            }
+        } catch (_: Exception) {
+        }
+        try {
+            val rangeReq = Request.Builder().url(url).get()
+            HttpClients.applyHeaders(rangeReq, headers, url)
+            rangeReq.header("Range", "bytes=0-1")
+            HttpClients.shared.newCall(rangeReq.build()).execute().use { resp ->
+                val cr = resp.header("Content-Range")
+                val total = cr?.substringAfter('/', "")?.toLongOrNull() ?: -1L
+                if (total > 0L) return total
+                return resp.header("Content-Length")?.toLongOrNull() ?: 0L
+            }
+        } catch (_: Exception) {
+            return 0L
+        }
+    }
+
+    private fun buildMediaHeaders(
+        mediaUrl: String,
+        pageUrl: String,
+        reqHeaders: Map<String, String>?
+    ): Map<String, String> {
+        val map = LinkedHashMap<String, String>()
+        val ua = reqHeaders?.entries?.firstOrNull { it.key.equals("User-Agent", true) }?.value
+            ?: HttpClients.DEFAULT_UA
+        map["User-Agent"] = ua
+
+        val ref = reqHeaders?.entries?.firstOrNull { it.key.equals("Referer", true) }?.value
+            ?.takeIf { it.isNotBlank() }
+            ?: pageUrl
+        if (ref.isNotBlank()) {
+            map["Referer"] = ref
+            try {
+                val u = Uri.parse(ref)
+                if (!u.scheme.isNullOrBlank() && !u.host.isNullOrBlank()) {
+                    map["Origin"] = "${u.scheme}://${u.host}"
+                }
+            } catch (_: Exception) {
+            }
+        }
+
+        try {
+            val cm = CookieManager.getInstance()
+            val mediaCookie = cm.getCookie(mediaUrl)
+            val pageCookie = if (pageUrl.isNotBlank()) cm.getCookie(pageUrl) else null
+            val chosenCookie = mediaCookie?.takeIf { it.isNotBlank() } ?: pageCookie
+            if (!chosenCookie.isNullOrBlank()) {
+                map["Cookie"] = chosenCookie
+            }
+        } catch (_: Exception) {
+        }
+        return map
+    }
+
+    private fun cleanWebTitle(raw: String?): String {
+        if (raw.isNullOrBlank()) return ""
+        return raw
+            .replace(
+                Regex(
+                    "\\s*[_\\-|–—]\\s*([A-Za-z0-9-]+\\.(ws|tv|com|net|org|me|cc)|央视网|CCTV节目官网|哔哩哔哩|bilibili|YouTube|在线观看|在线播放|高清|免费).*$",
+                    RegexOption.IGNORE_CASE
+                ),
+                ""
+            )
+            .trim()
+    }
+
+    private fun inferHeightFromUrl(url: String): Int {
+        val m = Regex("(?<!\\d)(2160|1440|1080|720|540|480|360|270|240)[pP]?(?!\\d)").find(url)
+        return m?.groupValues?.get(1)?.toIntOrNull() ?: 0
+    }
+
+    private fun guessTitleFromUrl(url: String): String {
+        return try {
+            val seg = Uri.parse(url).lastPathSegment?.substringBeforeLast('.') ?: "video"
+            seg.ifBlank { "网页视频" }
+        } catch (_: Exception) {
+            "网页视频"
+        }
+    }
+
+    private fun basePageKey(url: String): String {
+        return url.substringBefore('#').substringBefore('?').trimEnd('/')
+    }
+
+    companion object {
+        fun resolveUrl(baseUrl: String, ref: String): String {
+            val trimmed = ref.trim()
+            if (trimmed.startsWith("http://") || trimmed.startsWith("https://")) return trimmed
+            return try {
+                URI(baseUrl).resolve(trimmed).toString()
+            } catch (_: Exception) {
+                trimmed
+            }
+        }
+    }
+}

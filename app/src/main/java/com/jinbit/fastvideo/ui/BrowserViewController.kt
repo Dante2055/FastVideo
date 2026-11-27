@@ -1,0 +1,1587 @@
+package com.jinbit.fastvideo.ui
+
+import android.annotation.SuppressLint
+import android.content.Context
+import android.graphics.Bitmap
+import android.graphics.Canvas
+import android.graphics.Color
+import android.graphics.ColorFilter
+import android.graphics.CornerPathEffect
+import android.graphics.Paint
+import android.graphics.Path
+import android.graphics.PixelFormat
+import android.graphics.RectF
+import android.graphics.Typeface
+import android.graphics.drawable.Drawable
+import android.graphics.drawable.GradientDrawable
+import android.os.Handler
+import android.os.Looper
+import android.os.Message
+import android.text.Editable
+import android.text.InputType
+import android.text.TextWatcher
+import android.util.TypedValue
+import android.view.Gravity
+import android.view.KeyEvent
+import android.view.MotionEvent
+import android.view.View
+import android.view.ViewConfiguration
+import android.view.ViewGroup
+import android.view.ViewGroup.LayoutParams.MATCH_PARENT
+import android.view.ViewGroup.LayoutParams.WRAP_CONTENT
+import android.view.inputmethod.EditorInfo
+import android.view.inputmethod.InputMethodManager
+import android.webkit.CookieManager
+import android.webkit.JavascriptInterface
+import android.webkit.WebChromeClient
+import android.webkit.WebResourceRequest
+import android.webkit.WebResourceResponse
+import android.webkit.WebSettings
+import android.webkit.WebView
+import android.webkit.WebViewClient
+import android.widget.EditText
+import android.widget.FrameLayout
+import android.widget.GridLayout
+import android.widget.ImageView
+import android.widget.LinearLayout
+import android.widget.ProgressBar
+import android.widget.ScrollView
+import android.widget.TextView
+import android.widget.Toast
+import androidx.appcompat.app.AlertDialog
+import androidx.swiperefreshlayout.widget.SwipeRefreshLayout
+import kotlin.math.abs
+import com.jinbit.fastvideo.download.DownloadRepository
+import com.jinbit.fastvideo.model.BookmarkItem
+import com.jinbit.fastvideo.model.SniffedMediaGroup
+import com.jinbit.fastvideo.model.StoragePaths
+import com.jinbit.fastvideo.net.HttpClients
+import com.jinbit.fastvideo.sniffer.AdBlocker
+import com.jinbit.fastvideo.sniffer.HlsSniffer
+
+class BrowserViewController(
+    private val context: Context,
+    private val onDownloadEnqueued: () -> Unit
+) {
+    private inner class TabSession(
+        val id: Int,
+        val webView: WebView,
+        val sniffer: HlsSniffer,
+        var isHomeVisible: Boolean = true,
+        var isLoading: Boolean = false,
+        var currentUrl: String = "",
+        var currentTitle: String = "起始页"
+    )
+
+    private enum class AddressActionState { RELOAD, STOP, GO }
+    private enum class ToolbarIconKind { HOME, MORE_VERT, CLEAR_INPUT }
+
+    /**
+     * Pull-to-refresh wrapper tailored for video WebViews:
+     * never steals multi-touch pinch-zoom or horizontal `<video>` progress scrubbing.
+     */
+    private inner class SmartWebSwipeRefreshLayout(ctx: Context) : SwipeRefreshLayout(ctx) {
+        private val touchSlop = ViewConfiguration.get(ctx).scaledTouchSlop
+        private var downX = 0f
+        private var downY = 0f
+        private var disallowThisGesture = false
+
+        override fun onInterceptTouchEvent(ev: MotionEvent): Boolean {
+            if (ev.pointerCount > 1) {
+                disallowThisGesture = true
+                return false
+            }
+            when (ev.actionMasked) {
+                MotionEvent.ACTION_DOWN -> {
+                    downX = ev.x
+                    downY = ev.y
+                    disallowThisGesture = false
+                }
+                MotionEvent.ACTION_POINTER_DOWN -> {
+                    disallowThisGesture = true
+                    return false
+                }
+                MotionEvent.ACTION_MOVE -> {
+                    if (disallowThisGesture) return false
+                    val dx = abs(ev.x - downX)
+                    val dy = abs(ev.y - downY)
+                    if (dx > touchSlop && dx * 1.15f > dy) {
+                        disallowThisGesture = true
+                        return false
+                    }
+                }
+            }
+            if (disallowThisGesture) return false
+            return super.onInterceptTouchEvent(ev)
+        }
+    }
+
+    val rootView: FrameLayout = FrameLayout(context)
+
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private val tabs = ArrayList<TabSession>()
+    private var activeTabIndex = 0
+    private var tabIdSeq = 1
+
+    private lateinit var topBar: LinearLayout
+    private lateinit var urlInput: EditText
+    private lateinit var btnClearUrl: ImageView
+    private lateinit var btnReload: ImageView
+    private var currentActionState: AddressActionState = AddressActionState.RELOAD
+    private lateinit var btnSniffBulb: TextView
+    private lateinit var tvSniffBadge: TextView
+    private lateinit var btnTabCount: TextView
+    private lateinit var webProgressBar: ProgressBar
+    private lateinit var swipeRefresh: SmartWebSwipeRefreshLayout
+    private lateinit var webContainer: FrameLayout
+    private lateinit var startPageOverlay: ScrollView
+    private lateinit var bookmarksGrid: GridLayout
+    private lateinit var floatingSniffBar: LinearLayout
+    private lateinit var tvFloatingSniffText: TextView
+    private var activeSniffSheet: SniffBottomSheet? = null
+    private val stopRefreshSpinnerRunnable = Runnable {
+        if (::swipeRefresh.isInitialized && swipeRefresh.isRefreshing) {
+            swipeRefresh.isRefreshing = false
+        }
+    }
+
+    init {
+        buildBrowserLayout()
+        createNewTab(initialUrl = null, switchToIt = true)
+    }
+
+    private fun buildBrowserLayout() {
+        val pageCol = LinearLayout(context).apply {
+            orientation = LinearLayout.VERTICAL
+            setBackgroundColor(Color.WHITE)
+        }
+
+        // Focus-sink topBar: uniform 44dp vertical alignment across all controls!
+        topBar = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(6), dp(6), dp(6), dp(6))
+            setBackgroundColor(Color.WHITE)
+            isFocusable = true
+            isFocusableInTouchMode = true
+        }
+
+        val btnHome = toolbarVectorBtn(ToolbarIconKind.HOME, widthDp = 42, contentDesc = "主页") {
+            dismissUrlInputAndKeyboard()
+            val tab = currentTab() ?: return@toolbarVectorBtn
+            pauseWebViewMedia(tab.webView)
+            tab.isHomeVisible = true
+            syncActiveTabUi()
+        }
+
+        val addressBox = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            background = GradientDrawable().apply {
+                setColor(Color.parseColor("#F1F3F6"))
+                cornerRadius = dp(22).toFloat()
+            }
+            setPadding(dp(14), 0, dp(2), 0)
+        }
+
+        urlInput = EditText(context).apply {
+            hint = "搜索或输入网址"
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 14.5f)
+            setTextColor(Color.parseColor("#1A1D1F"))
+            setHintTextColor(Color.parseColor("#8A9099"))
+            background = null
+            isSingleLine = true
+            includeFontPadding = false
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(0, 0, dp(4), 0)
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI
+            imeOptions = EditorInfo.IME_ACTION_GO
+            setSelectAllOnFocus(true)
+            setOnFocusChangeListener { _, hasFocus ->
+                updateUrlActionIcons(hasFocus)
+            }
+            addTextChangedListener(object : TextWatcher {
+                override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
+                override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {
+                    updateUrlActionIcons(hasFocus())
+                }
+                override fun afterTextChanged(s: Editable?) {}
+            })
+            setOnEditorActionListener { _, actionId, event ->
+                if (actionId == EditorInfo.IME_ACTION_GO ||
+                    actionId == EditorInfo.IME_ACTION_SEARCH ||
+                    (event != null && event.keyCode == KeyEvent.KEYCODE_ENTER && event.action == KeyEvent.ACTION_DOWN)
+                ) {
+                    val textNow = text?.toString().orEmpty()
+                    dismissUrlInputAndKeyboard()
+                    loadFromInput(textNow)
+                    true
+                } else {
+                    false
+                }
+            }
+        }
+
+        btnClearUrl = ImageView(context).apply {
+            scaleType = ImageView.ScaleType.CENTER
+            setImageDrawable(createToolbarVectorDrawable(ToolbarIconKind.CLEAR_INPUT))
+            contentDescription = "清空网址"
+            visibility = View.GONE
+            applyBorderlessRipple()
+            setOnClickListener {
+                urlInput.setText("")
+                urlInput.requestFocus()
+            }
+        }
+
+        btnReload = ImageView(context).apply {
+            scaleType = ImageView.ScaleType.CENTER
+            setImageDrawable(createAddressActionDrawable(AddressActionState.RELOAD))
+            contentDescription = "刷新网页"
+            applyBorderlessRipple()
+            setOnClickListener {
+                when {
+                    urlInput.hasFocus() -> {
+                        val typed = urlInput.text?.toString().orEmpty()
+                        dismissUrlInputAndKeyboard()
+                        loadFromInput(typed)
+                    }
+                    else -> {
+                        val tab = currentTab() ?: return@setOnClickListener
+                        if (tab.isHomeVisible) return@setOnClickListener
+                        if (tab.isLoading) {
+                            tab.webView.stopLoading()
+                            tab.isLoading = false
+                            webProgressBar.visibility = View.GONE
+                            swipeRefresh.isRefreshing = false
+                            updateUrlActionIcons(false)
+                        } else {
+                            animate().rotationBy(360f).setDuration(420L).start()
+                            triggerReloadActiveTab(showSwipeSpinner = false)
+                        }
+                    }
+                }
+            }
+        }
+
+        addressBox.addView(urlInput, LinearLayout.LayoutParams(0, MATCH_PARENT, 1f))
+        addressBox.addView(btnClearUrl, LinearLayout.LayoutParams(dp(34), dp(42)))
+        addressBox.addView(btnReload, LinearLayout.LayoutParams(dp(42), dp(42)))
+
+        val sniffWrap = FrameLayout(context).apply {
+            applyBorderlessRipple()
+            setOnClickListener { openSniffSheet() }
+        }
+        btnSniffBulb = TextView(context).apply {
+            text = "💡"
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 18.5f)
+            includeFontPadding = false
+            gravity = Gravity.CENTER
+        }
+        tvSniffBadge = TextView(context).apply {
+            text = "0"
+            setTextColor(Color.WHITE)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 10f)
+            typeface = Typeface.DEFAULT_BOLD
+            includeFontPadding = false
+            gravity = Gravity.CENTER
+            setPadding(dp(4), 0, dp(4), 0)
+            background = GradientDrawable().apply {
+                setColor(Color.parseColor("#18B368"))
+                cornerRadius = dp(8).toFloat()
+            }
+            visibility = View.GONE
+        }
+        sniffWrap.addView(btnSniffBulb, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT, Gravity.CENTER))
+        sniffWrap.addView(tvSniffBadge, FrameLayout.LayoutParams(WRAP_CONTENT, dp(16), Gravity.TOP or Gravity.END).apply {
+            topMargin = dp(4)
+            rightMargin = dp(2)
+        })
+
+        btnTabCount = TextView(context).apply {
+            text = "1"
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
+            typeface = Typeface.DEFAULT_BOLD
+            includeFontPadding = false
+            setTextColor(Color.parseColor("#1A1D1F"))
+            gravity = Gravity.CENTER
+            background = GradientDrawable().apply {
+                setColor(Color.TRANSPARENT)
+                cornerRadius = dp(6).toFloat()
+                setStroke(dp(2), Color.parseColor("#2C3135"))
+            }
+            setOnClickListener { showTabsDialog() }
+        }
+        val tabWrap = FrameLayout(context).apply {
+            applyBorderlessRipple()
+            setOnClickListener { showTabsDialog() }
+            addView(btnTabCount, FrameLayout.LayoutParams(dp(24), dp(24), Gravity.CENTER))
+        }
+
+        val btnMenu = toolbarVectorBtn(ToolbarIconKind.MORE_VERT, widthDp = 36, contentDesc = "更多菜单") {
+            showBrowserMenu()
+        }
+
+        topBar.addView(btnHome, LinearLayout.LayoutParams(dp(42), dp(44)))
+        topBar.addView(addressBox, LinearLayout.LayoutParams(0, dp(44), 1f).apply {
+            leftMargin = dp(2)
+            rightMargin = dp(2)
+        })
+        topBar.addView(sniffWrap, LinearLayout.LayoutParams(dp(42), dp(44)))
+        topBar.addView(tabWrap, LinearLayout.LayoutParams(dp(40), dp(44)))
+        topBar.addView(btnMenu, LinearLayout.LayoutParams(dp(36), dp(44)))
+
+        pageCol.addView(topBar, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
+
+        webProgressBar = ProgressBar(context, null, android.R.attr.progressBarStyleHorizontal).apply {
+            max = 100
+            visibility = View.GONE
+        }
+        pageCol.addView(webProgressBar, LinearLayout.LayoutParams(MATCH_PARENT, dp(2)))
+
+        val contentStack = FrameLayout(context).apply {
+            setBackgroundColor(Color.parseColor("#F5F7FA"))
+        }
+        webContainer = FrameLayout(context)
+        swipeRefresh = SmartWebSwipeRefreshLayout(context).apply {
+            setColorSchemeColors(Color.parseColor("#18B368"))
+            setProgressBackgroundColorSchemeColor(Color.WHITE)
+            setDistanceToTriggerSync(dp(105))
+            setOnChildScrollUpCallback { _, _ ->
+                val tab = currentTab()
+                if (tab == null || tab.isHomeVisible || tab.currentUrl.isBlank()) {
+                    true
+                } else {
+                    tab.webView.scrollY > 0 || tab.webView.canScrollVertically(-1)
+                }
+            }
+            setOnRefreshListener {
+                dismissUrlInputAndKeyboard()
+                triggerReloadActiveTab(showSwipeSpinner = true)
+            }
+            addView(webContainer, ViewGroup.LayoutParams(MATCH_PARENT, MATCH_PARENT))
+        }
+        contentStack.addView(swipeRefresh, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
+
+        startPageOverlay = buildStartPage()
+        contentStack.addView(startPageOverlay, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
+
+        floatingSniffBar = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(16), dp(10), dp(12), dp(10))
+            background = GradientDrawable().apply {
+                setColor(Color.parseColor("#EE18B368"))
+                cornerRadius = dp(24).toFloat()
+            }
+            elevation = dp(6).toFloat()
+            visibility = View.GONE
+            setOnClickListener { openSniffSheet() }
+        }
+        tvFloatingSniffText = TextView(context).apply {
+            text = "▶ 已嗅探到视频 · 点击选择清晰度播放 / 下载"
+            setTextColor(Color.WHITE)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+            typeface = Typeface.DEFAULT_BOLD
+            maxLines = 1
+            ellipsize = android.text.TextUtils.TruncateAt.END
+        }
+        val btnDismissPill = TextView(context).apply {
+            text = "✕"
+            setTextColor(0xCCFFFFFF.toInt())
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
+            setPadding(dp(10), dp(2), dp(4), dp(2))
+            setOnClickListener { floatingSniffBar.visibility = View.GONE }
+        }
+        floatingSniffBar.addView(tvFloatingSniffText, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
+        floatingSniffBar.addView(btnDismissPill)
+
+        contentStack.addView(
+            floatingSniffBar,
+            FrameLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT, Gravity.BOTTOM).apply {
+                leftMargin = dp(16)
+                rightMargin = dp(16)
+                bottomMargin = dp(14)
+            }
+        )
+
+        pageCol.addView(contentStack, LinearLayout.LayoutParams(MATCH_PARENT, 0, 1f))
+        rootView.addView(pageCol, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
+    }
+
+    private fun triggerReloadActiveTab(showSwipeSpinner: Boolean) {
+        val tab = currentTab() ?: run {
+            swipeRefresh.isRefreshing = false
+            return
+        }
+        if (tab.isHomeVisible || tab.currentUrl.isBlank()) {
+            swipeRefresh.isRefreshing = false
+            return
+        }
+        mainHandler.removeCallbacks(stopRefreshSpinnerRunnable)
+        if (showSwipeSpinner) {
+            swipeRefresh.isRefreshing = true
+            mainHandler.postDelayed(stopRefreshSpinnerRunnable, 6000L)
+        }
+        tab.webView.reload()
+    }
+
+    private fun updateUrlActionIcons(hasFocus: Boolean) {
+        val hasText = !urlInput.text.isNullOrEmpty()
+        btnClearUrl.visibility = if (hasFocus && hasText) View.VISIBLE else View.GONE
+
+        val tab = currentTab()
+        val nextState = when {
+            hasFocus -> AddressActionState.GO
+            tab != null && !tab.isHomeVisible && tab.isLoading -> AddressActionState.STOP
+            else -> AddressActionState.RELOAD
+        }
+        btnReload.visibility = if (!hasFocus && tab?.isHomeVisible == true) View.INVISIBLE else View.VISIBLE
+        if (nextState != currentActionState) {
+            currentActionState = nextState
+            btnReload.rotation = 0f
+            btnReload.setImageDrawable(createAddressActionDrawable(nextState))
+            btnReload.contentDescription = when (nextState) {
+                AddressActionState.GO -> "前往网址"
+                AddressActionState.STOP -> "停止加载"
+                AddressActionState.RELOAD -> "刷新网页"
+            }
+        }
+    }
+
+    private fun buildStartPage(): ScrollView {
+        val sv = ScrollView(context).apply {
+            setBackgroundColor(Color.parseColor("#F5F7FA"))
+        }
+        val col = LinearLayout(context).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER_HORIZONTAL
+            setPadding(dp(20), dp(42), dp(20), dp(28))
+        }
+
+        val heroIcon = android.widget.ImageView(context).apply {
+            setImageResource(com.jinbit.fastvideo.R.drawable.brand_hero_icon)
+            clipToOutline = true
+            background = GradientDrawable().apply {
+                cornerRadius = dp(22).toFloat()
+            }
+        }
+        col.addView(heroIcon, LinearLayout.LayoutParams(dp(76), dp(76)).apply {
+            bottomMargin = dp(12)
+        })
+
+        val titleRow = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER
+        }
+        val logoTitle = TextView(context).apply {
+            text = "FastVideo"
+            setTextColor(Color.parseColor("#18B368"))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 28f)
+            typeface = Typeface.DEFAULT_BOLD
+        }
+        val verName = try {
+            context.packageManager.getPackageInfo(context.packageName, 0).versionName ?: ""
+        } catch (_: Exception) {
+            ""
+        }
+        titleRow.addView(logoTitle)
+        if (verName.isNotBlank()) {
+            val verBadge = TextView(context).apply {
+                text = "v$verName"
+                setTextColor(Color.parseColor("#18B368"))
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
+                typeface = Typeface.DEFAULT_BOLD
+                setPadding(dp(7), dp(2), dp(7), dp(2))
+                background = GradientDrawable().apply {
+                    setColor(Color.parseColor("#E8F8F0"))
+                    cornerRadius = dp(10).toFloat()
+                }
+            }
+            titleRow.addView(verBadge, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply {
+                leftMargin = dp(8)
+            })
+        }
+        val sub = TextView(context).apply {
+            text = "毫秒级视频嗅探 · 在线流式秒播 · 多档防风控极速下载"
+            setTextColor(Color.parseColor("#6F767E"))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
+            setPadding(0, dp(6), 0, dp(28))
+        }
+        col.addView(titleRow)
+        col.addView(sub)
+
+        val bmHeader = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(4), 0, dp(4), dp(10))
+        }
+        bmHeader.addView(TextView(context).apply {
+            text = "常用书签"
+            setTextColor(Color.parseColor("#1A1D1F"))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
+            typeface = Typeface.DEFAULT_BOLD
+        }, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
+
+        bmHeader.addView(TextView(context).apply {
+            text = "+ 添加书签"
+            setTextColor(Color.parseColor("#18B368"))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+            setOnClickListener { showAddBookmarkDialog("", "") }
+        })
+        col.addView(bmHeader, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
+
+        bookmarksGrid = GridLayout(context).apply {
+            columnCount = 4
+        }
+        col.addView(bookmarksGrid, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
+        sv.addView(col, FrameLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
+        refreshBookmarksGrid()
+        return sv
+    }
+
+    private fun refreshBookmarksGrid() {
+        bookmarksGrid.removeAllViews()
+        val items = DownloadRepository.getBookmarks()
+        val brandPalette = arrayOf(
+            "#18B368", "#3B82F6", "#F97316", "#EC4899",
+            "#8B5CF6", "#0EA5E9", "#E11D48", "#14B8A6"
+        )
+        items.forEachIndexed { idx, item ->
+            val card = LinearLayout(context).apply {
+                orientation = LinearLayout.VERTICAL
+                gravity = Gravity.CENTER_HORIZONTAL
+                setPadding(dp(6), dp(14), dp(6), dp(12))
+                background = GradientDrawable().apply {
+                    setColor(Color.WHITE)
+                    cornerRadius = dp(16).toFloat()
+                    setStroke(dp(1), Color.parseColor("#EAEFF4"))
+                }
+                elevation = dp(1).toFloat()
+                isClickable = true
+                isFocusable = true
+                setOnClickListener { loadUrlInActiveTab(item.url) }
+                setOnLongClickListener {
+                    AlertDialog.Builder(context)
+                        .setTitle(item.title)
+                        .setMessage("要删除该书签吗？\n${item.url}")
+                        .setPositiveButton("删除") { _, _ ->
+                            val next = items.toMutableList().also { it.removeAt(idx) }
+                            DownloadRepository.saveBookmarks(next)
+                            refreshBookmarksGrid()
+                        }
+                        .setNegativeButton("取消", null)
+                        .show()
+                    true
+                }
+            }
+            val lowerUrl = item.url.lowercase()
+            val badgeHex = when {
+                lowerUrl.contains("bing") -> "#0284C7"
+                lowerUrl.contains("duckduckgo") -> "#EA580C"
+                lowerUrl.contains("google") -> "#2563EB"
+                lowerUrl.contains("bilibili") -> "#FB7185"
+                lowerUrl.contains("youtube") -> "#DC2626"
+                lowerUrl.contains("cctv") -> "#E11D48"
+                else -> brandPalette[kotlin.math.abs(item.url.hashCode()) % brandPalette.size]
+            }
+            val badge = TextView(context).apply {
+                text = item.title.trim().take(1).uppercase()
+                setTextColor(Color.WHITE)
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 17f)
+                typeface = Typeface.DEFAULT_BOLD
+                includeFontPadding = false
+                gravity = Gravity.CENTER
+                background = GradientDrawable().apply {
+                    shape = GradientDrawable.RECTANGLE
+                    cornerRadius = dp(14).toFloat()
+                    setColor(Color.parseColor(badgeHex))
+                }
+            }
+            val tvName = TextView(context).apply {
+                text = item.title
+                setTextColor(Color.parseColor("#1F2429"))
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.8f)
+                typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+                gravity = Gravity.CENTER
+                textAlignment = View.TEXT_ALIGNMENT_CENTER
+                maxLines = 1
+                ellipsize = android.text.TextUtils.TruncateAt.END
+                setPadding(dp(2), dp(9), dp(2), 0)
+            }
+            card.addView(badge, LinearLayout.LayoutParams(dp(44), dp(44)))
+            card.addView(tvName, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
+
+            val lp = GridLayout.LayoutParams().apply {
+                width = 0
+                height = WRAP_CONTENT
+                columnSpec = GridLayout.spec(idx % 4, 1f)
+                setMargins(dp(5), dp(5), dp(5), dp(5))
+            }
+            bookmarksGrid.addView(card, lp)
+        }
+    }
+
+    @SuppressLint("SetJavaScriptEnabled", "ClickableViewAccessibility")
+    private fun createNewTab(initialUrl: String?, switchToIt: Boolean) {
+        lateinit var tabRef: TabSession
+        val sniffer = HlsSniffer { groups, latest ->
+            mainHandler.post {
+                if (currentTab()?.id == tabRef.id) {
+                    updateSniffIndicators(groups, latest != null)
+                    activeSniffSheet?.onGroupsUpdated()
+                }
+            }
+        }
+
+        val wv = WebView(context)
+        CookieManager.getInstance().setAcceptCookie(true)
+        CookieManager.getInstance().setAcceptThirdPartyCookies(wv, true)
+
+        // Touching the webpage automatically dismisses address bar editing & keyboard!
+        wv.setOnTouchListener { _, _ ->
+            if (urlInput.hasFocus()) {
+                dismissUrlInputAndKeyboard()
+                if (!tabRef.isHomeVisible) {
+                    urlInput.setText(tabRef.currentUrl)
+                }
+            }
+            false
+        }
+
+        wv.settings.apply {
+            javaScriptEnabled = true
+            domStorageEnabled = true
+            mediaPlaybackRequiresUserGesture = false
+            mixedContentMode = WebSettings.MIXED_CONTENT_ALWAYS_ALLOW
+            useWideViewPort = true
+            loadWithOverviewMode = true
+            setSupportZoom(true)
+            builtInZoomControls = true
+            displayZoomControls = false
+            setSupportMultipleWindows(true)
+            userAgentString = HttpClients.DEFAULT_UA
+        }
+
+        wv.addJavascriptInterface(object {
+            @JavascriptInterface
+            fun onMediaDetected(mediaUrl: String?, pageUrl: String?, pageTitle: String?) {
+                if (mediaUrl.isNullOrBlank()) return
+                sniffer.inspectCandidateUrl(
+                    candidateUrl = mediaUrl,
+                    pageUrl = pageUrl.orEmpty(),
+                    pageTitle = pageTitle,
+                    requestHeaders = null
+                )
+            }
+
+            @JavascriptInterface
+            fun onPageMeta(pageUrl: String?, pageTitle: String?, thumbUrl: String?, cctvGuid: String?) {
+                val u = pageUrl.orEmpty()
+                if (u.isNotBlank()) {
+                    mainHandler.post {
+                        if (u != tabRef.currentUrl) {
+                            tabRef.currentUrl = u
+                            sniffer.onPageReset(u)
+                            if (currentTab()?.id == tabRef.id && !urlInput.hasFocus()) {
+                                urlInput.setText(u)
+                            }
+                        }
+                    }
+                }
+                sniffer.updatePageMetadata(u, pageTitle, thumbUrl)
+                if (!cctvGuid.isNullOrBlank()) {
+                    sniffer.inspectCctvPid(cctvGuid, u, pageTitle)
+                }
+            }
+        }, "FastVideoBridge")
+
+        wv.webViewClient = object : WebViewClient() {
+            override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean {
+                val target = request.url?.toString().orEmpty()
+                if (AdBlocker.shouldBlockNavigation(tabRef.currentUrl, target)) {
+                    return true
+                }
+                return false
+            }
+
+            override fun shouldInterceptRequest(view: WebView, request: WebResourceRequest): WebResourceResponse? {
+                val reqUrl = request.url?.toString().orEmpty()
+                if (AdBlocker.isAdUrl(reqUrl)) {
+                    return AdBlocker.emptyResponse(reqUrl)
+                }
+                val lower = reqUrl.lowercase()
+                if (lower.contains("gethttpvideoinfo.do") ||
+                    (!lower.contains("/preview.mp4") &&
+                        (lower.contains(".m3u8") || Regex("\\.(mp4|mkv|webm|mov)(\\?.*)?$").containsMatchIn(lower)))
+                ) {
+                    sniffer.inspectCandidateUrl(
+                        candidateUrl = reqUrl,
+                        pageUrl = tabRef.currentUrl,
+                        pageTitle = tabRef.currentTitle,
+                        requestHeaders = request.requestHeaders
+                    )
+                }
+                return super.shouldInterceptRequest(view, request)
+            }
+
+            override fun onPageStarted(view: WebView, url: String?, favicon: Bitmap?) {
+                val u = url.orEmpty()
+                tabRef.currentUrl = u
+                tabRef.isLoading = true
+                sniffer.onPageReset(u)
+                if (currentTab()?.id == tabRef.id) {
+                    dismissUrlInputAndKeyboard()
+                    urlInput.setText(u)
+                    updateUrlActionIcons(false)
+                }
+                injectMediaHookJs(view)
+            }
+
+            override fun onPageFinished(view: WebView, url: String?) {
+                val u = url.orEmpty()
+                tabRef.currentUrl = u
+                tabRef.isLoading = false
+                tabRef.currentTitle = view.title.orEmpty().ifBlank { u }
+                sniffer.updatePageMetadata(u, view.title)
+                if (currentTab()?.id == tabRef.id) {
+                    if (!urlInput.hasFocus()) {
+                        urlInput.setText(u)
+                    }
+                    mainHandler.removeCallbacks(stopRefreshSpinnerRunnable)
+                    swipeRefresh.isRefreshing = false
+                    updateUrlActionIcons(urlInput.hasFocus())
+                }
+                injectMediaHookJs(view)
+            }
+        }
+
+        wv.webChromeClient = object : WebChromeClient() {
+            override fun onProgressChanged(view: WebView?, newProgress: Int) {
+                val loadingNow = newProgress in 1..99
+                val stateFlipped = (tabRef.isLoading != loadingNow)
+                tabRef.isLoading = loadingNow
+                if (currentTab()?.id == tabRef.id) {
+                    webProgressBar.progress = newProgress
+                    webProgressBar.visibility = if (loadingNow) View.VISIBLE else View.GONE
+                    if (newProgress >= 85 && swipeRefresh.isRefreshing) {
+                        mainHandler.removeCallbacks(stopRefreshSpinnerRunnable)
+                        swipeRefresh.isRefreshing = false
+                    }
+                    if (stateFlipped) {
+                        updateUrlActionIcons(urlInput.hasFocus())
+                    }
+                }
+            }
+
+            override fun onReceivedTitle(view: WebView?, title: String?) {
+                if (!title.isNullOrBlank()) {
+                    tabRef.currentTitle = title
+                    sniffer.updatePageMetadata(tabRef.currentUrl, title)
+                }
+            }
+
+            override fun onCreateWindow(
+                view: WebView?,
+                isDialog: Boolean,
+                isUserGesture: Boolean,
+                resultMsg: Message?
+            ): Boolean {
+                return false
+            }
+        }
+
+        tabRef = TabSession(
+            id = tabIdSeq++,
+            webView = wv,
+            sniffer = sniffer,
+            isHomeVisible = initialUrl.isNullOrBlank()
+        )
+        tabs.add(tabRef)
+        if (switchToIt) {
+            activeTabIndex = tabs.lastIndex
+            syncActiveTabUi()
+        } else {
+            btnTabCount.text = tabs.size.toString()
+        }
+        if (!initialUrl.isNullOrBlank()) {
+            loadUrlInTab(tabRef, initialUrl)
+        }
+    }
+
+    private fun injectMediaHookJs(view: WebView) {
+        val adEnabled = if (AdBlocker.enabled) "true" else "false"
+        val js = """
+            (function() {
+                var AD_RE = /tsyndicate|tscprts|doppio|bcrncdn|strpst|stripst|stripchat|xlivrdr|myavlive|rmhfrtnd|mnaspm|chaturbate|highwebmedia|bongacams|livejasmin|awempire|naiadsystems|lovense|exoclick|exosrv|magsrv|realsrv|juicyads|jads\.co|adsterra|clickadilla|trafficjunky|adtng|trafficstars|popads|popcash|hilltopads|spot_id=|\/api\/cams/i;
+
+                if ($adEnabled) {
+                    try { window.open = function() { return null; }; } catch(e) {}
+                }
+
+                function injectCssInto(root) {
+                    if (!$adEnabled || !root || (root.getElementById && root.getElementById('__fv_adblock_style'))) return;
+                    if (root.querySelector && root.querySelector('#__fv_adblock_style')) return;
+                    var st = document.createElement('style');
+                    st.id = '__fv_adblock_style';
+                    st.textContent = [
+                        'iframe[src*="xlivrdr"], iframe[src*="myavlive"], iframe[src*="rmhfrtnd"], iframe[src*="mnaspm"],',
+                        'iframe[src*="doppio"], iframe[src*="strpst"], iframe[src*="stripchat"], iframe[src*="chaturbate"],',
+                        'iframe[src*="tsyndicate"], iframe[src*="tscprts"], iframe[src*="exoclick"], iframe[src*="magsrv"], iframe[src*="realsrv"],',
+                        'iframe[src*="juicyads"], iframe[src*="adsterra"], iframe[src*="clickadilla"], iframe[src*="traffic"],',
+                        'iframe[src*="lovense"], iframe[src*="bongacams"], iframe[src*="livejasmin"], iframe[src*="spot_id="],',
+                        'img[src*="doppiocdn"], img[src*="strpst"], img[src*="bcrncdn"], video[src*="doppiocdn"], video[src*="bcrncdn"],',
+                        '[id*="exo_"], [class*="exo-native"], [id*="ts_ad"], [class*="ts-outstream"], [class*="popunder"] {',
+                        '  display: none !important; visibility: hidden !important; height: 0 !important; max-height: 0 !important; overflow: hidden !important; pointer-events: none !important;',
+                        '}'
+                    ].join('\n');
+                    var target = root.head || root.documentElement || root;
+                    if (target && target.appendChild) target.appendChild(st);
+                }
+                injectCssInto(document);
+
+                function killNode(el) {
+                    if (!el) return;
+                    try {
+                        var vids = el.querySelectorAll ? el.querySelectorAll('video, audio') : [];
+                        for (var k = 0; k < vids.length; k++) {
+                            try { vids[k].pause(); vids[k].removeAttribute('src'); vids[k].load(); } catch(e) {}
+                        }
+                        el.remove();
+                    } catch(e) {}
+                }
+
+                function isSiteNavigationOrUi(el) {
+                    if (!el || !el.querySelectorAll) return false;
+                    if (el.closest && el.closest('header, nav, form, [role="navigation"], [role="menu"], [role="dialog"], [aria-modal="true"]')) {
+                        return true;
+                    }
+                    if (el.querySelector('header, nav, form, input, select, textarea, [role="navigation"], [role="menu"], [role="dialog"]')) {
+                        return true;
+                    }
+                    var links = el.querySelectorAll('a[href]');
+                    for (var i = 0; i < links.length; i++) {
+                        var h = (links[i].getAttribute('href') || '').trim();
+                        if (!h || h === '#' || h.indexOf('javascript:') === 0) continue;
+                        if (h.charAt(0) === '/' && h.indexOf('//') !== 0 && h.indexOf('/out/') === -1) return true;
+                        if (location.hostname && h.indexOf(location.hostname) !== -1 && h.indexOf('/out/') === -1) return true;
+                    }
+                    return false;
+                }
+
+                function isProtectedMoviePlayer(el) {
+                    if (!el || !el.querySelector) return false;
+                    if (el.id === 'player' || (el.classList && el.classList.contains('plyr'))) return true;
+                    if (el.querySelector('.plyr, #player, video#player, .video-js, .jwplayer, .dplayer, .artplayer-app')) return true;
+                    var pfs = el.querySelectorAll('iframe[allowfullscreen]');
+                    for (var i = 0; i < pfs.length; i++) {
+                        var psrc = pfs[i].getAttribute('src') || pfs[i].getAttribute('data-src') || '';
+                        if (psrc && !AD_RE.test(psrc) && pfs[i].offsetWidth >= window.innerWidth * 0.7) return true;
+                    }
+                    var vs = el.querySelectorAll('video');
+                    for (var j = 0; j < vs.length; j++) {
+                        var v = vs[j];
+                        var vsrc = v.currentSrc || v.getAttribute('src') || '';
+                        if (AD_RE.test(vsrc)) continue;
+                        if (v.closest && v.closest('a[href]')) continue;
+                        if (v.offsetWidth >= window.innerWidth * 0.72) return true;
+                    }
+                    return false;
+                }
+
+                function isCamCardText(txt) {
+                    if (!txt || txt.length > 420) return false;
+                    var hasLive = txt.indexOf('LIVE') !== -1 || txt.indexOf('直播') !== -1;
+                    if (!hasLive) return false;
+                    if (txt.indexOf('♀') !== -1 || txt.indexOf('⚤') !== -1 || txt.indexOf('♂') !== -1 ||
+                        txt.toLowerCase().indexOf('lovense') !== -1) {
+                        return true;
+                    }
+                    // Catch dual/multi live-cam strip ("直播 ... 直播" + close ×/✕)
+                    var liveMatches = txt.match(/直播|\bLIVE\b/g);
+                    if (liveMatches && liveMatches.length >= 2) return true;
+                    if (/[×✕✖]/.test(txt) && txt.length < 180) return true;
+                    return false;
+                }
+
+                function isDualLiveCamBanner(el) {
+                    if (!el || !el.querySelectorAll) return false;
+                    var badges = 0;
+                    var hasClose = false;
+                    var sub = el.querySelectorAll('span, div, b, i, button, svg');
+                    for (var s = 0; s < sub.length && s < 60; s++) {
+                        var t = (sub[s].textContent || '').trim();
+                        if (t === '直播' || t === 'LIVE') badges++;
+                        if (t === '×' || t === '✕' || t === '✖' || t.toLowerCase() === 'close') hasClose = true;
+                    }
+                    if (badges >= 2) return true;
+                    if (badges >= 1 && (hasClose || el.querySelectorAll('video').length >= 2)) return true;
+                    return false;
+                }
+
+                function sweepRoot(root) {
+                    if (!$adEnabled || !root || !root.querySelectorAll) return;
+                    injectCssInto(root);
+
+                    var iframes = root.querySelectorAll('iframe');
+                    for (var i = 0; i < iframes.length; i++) {
+                        var f = iframes[i];
+                        if (f.closest && f.closest('.plyr, #player')) continue;
+                        var src = f.getAttribute('src') || f.getAttribute('data-src') || '';
+                        var idCls = (f.id || '') + ' ' + (f.className || '');
+                        var h = f.offsetHeight || parseInt(f.getAttribute('height') || '0', 10);
+                        var allowFs = f.hasAttribute('allowfullscreen') || f.hasAttribute('webkitallowfullscreen');
+                        if (AD_RE.test(src) || AD_RE.test(idCls) ||
+                            (!allowFs && (!src || src === 'about:blank') && h > 0 && h <= 320)) {
+                            killNode(f);
+                        }
+                    }
+
+                    var nodes = root.querySelectorAll('div, aside, section, ins, a');
+                    for (var j = 0; j < nodes.length; j++) {
+                        var el = nodes[j];
+                        if (!el.isConnected) continue;
+                        if (el.shadowRoot) sweepRoot(el.shadowRoot);
+                        if (isProtectedMoviePlayer(el) || isSiteNavigationOrUi(el)) continue;
+
+                        if (el.tagName === 'A') {
+                            var href = el.getAttribute('href') || '';
+                            if (href && (AD_RE.test(href) || href.indexOf('/out/') !== -1) && el.querySelector('img, video, picture, canvas')) {
+                                killNode(el);
+                            }
+                            continue;
+                        }
+
+                        var cs = window.getComputedStyle(el);
+                        if (cs.position === 'fixed' || cs.position === 'sticky') {
+                            var rect = el.getBoundingClientRect();
+                            if (rect.height > 30 && rect.height < 380 && rect.top > window.innerHeight * 0.35) {
+                                var txt = (el.innerText || '').trim();
+                                if (isCamCardText(txt) || isDualLiveCamBanner(el) ||
+                                    txt.indexOf('直播') !== -1 || /\bLIVE\b/.test(txt) ||
+                                    el.querySelectorAll('video').length >= 1 ||
+                                    el.querySelector('img[src*="doppio"], img[src*="strpst"], img[src*="bcrncdn"], video[src*="doppio"], a[href*="myavlive"], a[href*="xlivrdr"], a[href*="stripchat"], a[href*="tsyndicate"]')) {
+                                    killNode(el);
+                                    continue;
+                                }
+                            }
+                        }
+
+                        var h2 = el.offsetHeight;
+                        if (h2 > 40 && h2 < 460) {
+                            var t2 = (el.innerText || '').trim();
+                            if (isCamCardText(t2) || isDualLiveCamBanner(el)) {
+                                killNode(el);
+                            }
+                        }
+                    }
+                }
+
+                function extractMetaAndReport() {
+                    try {
+                        var og = document.querySelector('meta[property="og:image"], meta[name="twitter:image"]');
+                        var posterEl = document.querySelector('video[poster]');
+                        var thumb = (posterEl && posterEl.getAttribute('poster')) || (og && og.getAttribute('content')) || '';
+                        if (thumb) {
+                            try { thumb = new URL(thumb, location.href).href; } catch(e) {}
+                        }
+                        var cGuid = '';
+                        if (typeof window.guid === 'string' && /^[0-9a-f]{32}$/i.test(window.guid)) {
+                            cGuid = window.guid;
+                        }
+                        FastVideoBridge.onPageMeta(location.href, document.title || '', thumb, cGuid);
+                    } catch(e) {}
+                }
+
+                function sweepAds() {
+                    if (!$adEnabled) return;
+                    try { sweepRoot(document); } catch(e) {}
+                }
+
+                if (!window.__fvHooked) {
+                    window.__fvHooked = true;
+                    function report(u) {
+                        if (!u || typeof u !== 'string' || AD_RE.test(u) || /\/preview\.mp4(\?|$)/i.test(u)) return;
+                        if (u.indexOf('getHttpVideoInfo.do') !== -1 || u.indexOf('.m3u8') !== -1 || /\.(mp4|webm|mkv)(\?|$)/i.test(u)) {
+                            try {
+                                var abs = new URL(u, location.href).href;
+                                if (!AD_RE.test(abs)) {
+                                    FastVideoBridge.onMediaDetected(abs, location.href, document.title || '');
+                                }
+                            } catch(e) {}
+                        }
+                    }
+                    var origOpen = XMLHttpRequest.prototype.open;
+                    XMLHttpRequest.prototype.open = function(m, u) {
+                        report(u);
+                        return origOpen.apply(this, arguments);
+                    };
+                    if (window.fetch) {
+                        var origFetch = window.fetch;
+                        window.fetch = function(input) {
+                            try { report(typeof input === 'string' ? input : (input && input.url)); } catch(e) {}
+                            return origFetch.apply(this, arguments);
+                        };
+                    }
+                    // Hook SPA history navigation (e.g. playlist auto-next!)
+                    try {
+                        var origPush = history.pushState;
+                        history.pushState = function() {
+                            var r = origPush.apply(this, arguments);
+                            setTimeout(extractMetaAndReport, 120);
+                            return r;
+                        };
+                        var origReplace = history.replaceState;
+                        history.replaceState = function() {
+                            var r = origReplace.apply(this, arguments);
+                            setTimeout(extractMetaAndReport, 120);
+                            return r;
+                        };
+                        window.addEventListener('popstate', function() {
+                            setTimeout(extractMetaAndReport, 120);
+                        });
+                    } catch(e) {}
+
+                    function isAdOrThumbVideo(v) {
+                        if (!v) return true;
+                        if (v.closest && v.closest('a[href]')) return true;
+                        var w = v.offsetWidth || 0;
+                        if (w > 0 && w < window.innerWidth * 0.54) return true;
+                        var p = v.parentElement;
+                        for (var d = 0; d < 4 && p; d++) {
+                            var t = (p.innerText || '').trim();
+                            if (t.length > 0 && t.length < 200 && (t.indexOf('直播') !== -1 || /\bLIVE\b/.test(t))) {
+                                return true;
+                            }
+                            p = p.parentElement;
+                        }
+                        return false;
+                    }
+
+                    document.addEventListener('loadedmetadata', function(e) {
+                        if (e.target && e.target.currentSrc) {
+                            if (isAdOrThumbVideo(e.target)) return;
+                            report(e.target.currentSrc);
+                        }
+                    }, true);
+                    var sweepTimer = null;
+                    try {
+                        var mo = new MutationObserver(function() {
+                            if (sweepTimer) return;
+                            sweepTimer = setTimeout(function() {
+                                sweepTimer = null;
+                                sweepAds();
+                            }, 180);
+                        });
+                        mo.observe(document.documentElement || document, { childList: true, subtree: true });
+                    } catch(e) {}
+                    setInterval(function() {
+                        sweepAds();
+                        extractMetaAndReport();
+                        var vids = document.querySelectorAll('video, source');
+                        for (var i = 0; i < vids.length; i++) {
+                            var v = vids[i];
+                            var ownerVid = v.tagName === 'SOURCE' ? v.parentElement : v;
+                            if (isAdOrThumbVideo(ownerVid)) continue;
+                            report(v.currentSrc || v.src);
+                        }
+                    }, 1000);
+                }
+                extractMetaAndReport();
+                sweepAds();
+                setTimeout(function() { extractMetaAndReport(); sweepAds(); }, 400);
+            })();
+        """.trimIndent()
+        view.evaluateJavascript(js, null)
+    }
+
+    fun pauseAllWebMedia() {
+        for (t in tabs) {
+            pauseWebViewMedia(t.webView)
+        }
+    }
+
+    private fun pauseWebViewMedia(wv: WebView) {
+        try {
+            wv.evaluateJavascript(
+                "(function(){var m=document.querySelectorAll('video,audio');for(var i=0;i<m.length;i++){try{m[i].pause();}catch(e){}}})();",
+                null
+            )
+        } catch (_: Exception) {
+        }
+    }
+
+    fun dismissUrlInputAndKeyboard() {
+        val imm = context.getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager
+        imm?.hideSoftInputFromWindow(urlInput.windowToken, 0)
+        urlInput.clearFocus()
+        topBar.requestFocus()
+        updateUrlActionIcons(false)
+    }
+
+    fun openExternalUrl(url: String) {
+        dismissUrlInputAndKeyboard()
+        loadUrlInActiveTab(url)
+    }
+
+    private fun loadFromInput(raw: String) {
+        val trimmed = raw.trim()
+        if (trimmed.isEmpty()) return
+        val url = when {
+            trimmed.startsWith("http://") || trimmed.startsWith("https://") -> trimmed
+            trimmed.contains(".") && !trimmed.contains(" ") -> "https://$trimmed"
+            else -> "https://duckduckgo.com/?q=${android.net.Uri.encode(trimmed)}"
+        }
+        loadUrlInActiveTab(url)
+    }
+
+    private fun loadUrlInActiveTab(url: String) {
+        val tab = currentTab() ?: return
+        loadUrlInTab(tab, url)
+    }
+
+    private fun loadUrlInTab(tab: TabSession, url: String) {
+        dismissUrlInputAndKeyboard()
+        tab.isHomeVisible = false
+        tab.currentUrl = url
+        urlInput.setText(url)
+        tab.webView.loadUrl(url)
+        syncActiveTabUi()
+    }
+
+    private fun syncActiveTabUi() {
+        val tab = currentTab() ?: return
+        btnTabCount.text = tabs.size.toString()
+        webContainer.removeAllViews()
+        webContainer.addView(tab.webView, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
+
+        if (tab.isHomeVisible) {
+            startPageOverlay.visibility = View.VISIBLE
+            swipeRefresh.isRefreshing = false
+            swipeRefresh.isEnabled = false
+            urlInput.setText("")
+            floatingSniffBar.visibility = View.GONE
+            updateSniffIndicators(emptyList(), false)
+            updateUrlActionIcons(urlInput.hasFocus())
+            refreshBookmarksGrid()
+        } else {
+            startPageOverlay.visibility = View.GONE
+            swipeRefresh.isEnabled = true
+            if (!urlInput.hasFocus()) {
+                urlInput.setText(tab.currentUrl)
+            }
+            updateUrlActionIcons(urlInput.hasFocus())
+            updateSniffIndicators(tab.sniffer.getGroups(), false)
+        }
+    }
+
+    private fun updateSniffIndicators(groups: List<SniffedMediaGroup>, newlyFound: Boolean) {
+        val count = groups.size
+        if (count > 0) {
+            tvSniffBadge.text = count.toString()
+            tvSniffBadge.visibility = View.VISIBLE
+            btnSniffBulb.alpha = 1.0f
+            val top = groups.first()
+            val durOrSize = when {
+                top.durationSec > 0L -> StoragePaths.formatDurationSec(top.durationSec)
+                top.maxEstimatedBytes > 0L -> StoragePaths.formatBytes(top.maxEstimatedBytes)
+                else -> ""
+            }
+            val bestRes = top.bestResolutionLabel
+            val metaParts = buildList {
+                if (durOrSize.isNotBlank()) add(durOrSize)
+                if (bestRes.isNotBlank()) add(bestRes)
+            }.joinToString(" · ")
+            val varSuffix = if (top.variants.size > 1) " (${top.variants.size}清晰度)" else ""
+            tvFloatingSniffText.text = if (metaParts.isNotBlank()) {
+                "▶ 已嗅探 [$metaParts]$varSuffix · 播放/下载"
+            } else {
+                "▶ 已嗅探到视频$varSuffix · 点击播放/下载"
+            }
+            if (newlyFound && currentTab()?.isHomeVisible == false) {
+                floatingSniffBar.visibility = View.VISIBLE
+            }
+        } else {
+            tvSniffBadge.visibility = View.GONE
+            btnSniffBulb.alpha = 0.5f
+            floatingSniffBar.visibility = View.GONE
+        }
+    }
+
+    private fun openSniffSheet() {
+        dismissUrlInputAndKeyboard()
+        val tab = currentTab() ?: return
+        activeSniffSheet?.dismissQuietly()
+        val sheet = SniffBottomSheet(
+            context = context,
+            groupsProvider = { tab.sniffer.getGroups() },
+            onBeforePlay = { pauseAllWebMedia() },
+            onDownloadEnqueued = onDownloadEnqueued,
+            onDismissed = {
+                if (activeSniffSheet === it) {
+                    activeSniffSheet = null
+                }
+            }
+        )
+        activeSniffSheet = sheet
+        sheet.show()
+    }
+
+    private fun showTabsDialog() {
+        dismissUrlInputAndKeyboard()
+        val items = tabs.mapIndexed { idx, t ->
+            val mark = if (idx == activeTabIndex) "● " else "   "
+            val label = if (t.isHomeVisible) "起始页" else t.currentTitle.ifBlank { t.currentUrl }.take(32)
+            "$mark$label"
+        }.toMutableList()
+        items.add("➕ 新建标签页")
+        if (tabs.size > 1) {
+            items.add("🗑 关闭当前标签页")
+        }
+
+        AlertDialog.Builder(context)
+            .setTitle("标签页 (${tabs.size})")
+            .setItems(items.toTypedArray()) { _, which ->
+                when {
+                    which < tabs.size -> {
+                        if (which != activeTabIndex) {
+                            currentTab()?.let { pauseWebViewMedia(it.webView) }
+                        }
+                        activeTabIndex = which
+                        syncActiveTabUi()
+                    }
+                    which == tabs.size -> {
+                        currentTab()?.let { pauseWebViewMedia(it.webView) }
+                        createNewTab(initialUrl = null, switchToIt = true)
+                    }
+                    else -> {
+                        val removed = tabs.removeAt(activeTabIndex)
+                        pauseWebViewMedia(removed.webView)
+                        removed.webView.destroy()
+                        activeTabIndex = activeTabIndex.coerceAtMost(tabs.lastIndex)
+                        syncActiveTabUi()
+                    }
+                }
+            }
+            .show()
+    }
+
+    private fun showBrowserMenu() {
+        dismissUrlInputAndKeyboard()
+        val tab = currentTab()
+        BrowserSheets.showBrowserMenuSheet(
+            context = context,
+            bookmarkCount = DownloadRepository.getBookmarks().size,
+            onAddBookmark = {
+                if (tab == null || tab.isHomeVisible || tab.currentUrl.isBlank()) {
+                    Toast.makeText(context, "请先打开一个网页再收藏", Toast.LENGTH_SHORT).show()
+                } else {
+                    showAddBookmarkDialog(tab.currentTitle, tab.currentUrl)
+                }
+            },
+            onManageBookmarks = { showBookmarksListDialog() },
+            onAdBlockToggled = { enabled ->
+                if (tab != null && !tab.isHomeVisible) {
+                    tab.webView.reload()
+                }
+                Toast.makeText(
+                    context,
+                    if (enabled) "已开启广告与弹窗拦截" else "已关闭广告拦截",
+                    Toast.LENGTH_SHORT
+                ).show()
+            },
+            onClearWebCache = {
+                for (t in tabs) {
+                    t.webView.clearCache(true)
+                }
+                Toast.makeText(context, "已清除网页缓存", Toast.LENGTH_SHORT).show()
+            },
+            onOpenSettings = {
+                BrowserSheets.showSettingsSheet(
+                    context = context,
+                    onAdBlockChanged = { enabled ->
+                        if (tab != null && !tab.isHomeVisible) {
+                            tab.webView.reload()
+                        }
+                    },
+                    onClearWebCacheQuietly = {
+                        for (t in tabs) {
+                            t.webView.clearCache(true)
+                        }
+                    }
+                )
+            }
+        )
+    }
+
+    private fun showAddBookmarkDialog(defaultTitle: String, defaultUrl: String) {
+        val layout = LinearLayout(context).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(20), dp(12), dp(20), dp(4))
+        }
+        val etTitle = EditText(context).apply {
+            hint = "书签名称"
+            setText(defaultTitle)
+        }
+        val etUrl = EditText(context).apply {
+            hint = "网址 (https://...)"
+            setText(defaultUrl)
+        }
+        layout.addView(etTitle)
+        layout.addView(etUrl)
+
+        AlertDialog.Builder(context)
+            .setTitle("添加书签")
+            .setView(layout)
+            .setPositiveButton("保存") { _, _ ->
+                val t = etTitle.text?.toString()?.trim().orEmpty()
+                val u = etUrl.text?.toString()?.trim().orEmpty()
+                if (u.isNotBlank()) {
+                    val list = DownloadRepository.getBookmarks().toMutableList()
+                    list.add(BookmarkItem(t.ifBlank { u }, if (u.startsWith("http")) u else "https://$u"))
+                    DownloadRepository.saveBookmarks(list)
+                    refreshBookmarksGrid()
+                    Toast.makeText(context, "书签已保存", Toast.LENGTH_SHORT).show()
+                }
+            }
+            .setNegativeButton("取消", null)
+            .show()
+    }
+
+    private fun showBookmarksListDialog() {
+        val list = DownloadRepository.getBookmarks()
+        if (list.isEmpty()) {
+            Toast.makeText(context, "暂无书签", Toast.LENGTH_SHORT).show()
+            return
+        }
+        val names = list.map { "${it.title}\n${it.url}" }.toTypedArray()
+        AlertDialog.Builder(context)
+            .setTitle("书签列表（长按起始页图标可删除）")
+            .setItems(names) { _, which ->
+                loadUrlInActiveTab(list[which].url)
+            }
+            .show()
+    }
+
+    fun handleBackPressed(): Boolean {
+        if (urlInput.hasFocus()) {
+            dismissUrlInputAndKeyboard()
+            currentTab()?.let { if (!it.isHomeVisible) urlInput.setText(it.currentUrl) }
+            return true
+        }
+        val tab = currentTab() ?: return false
+        if (!tab.isHomeVisible) {
+            if (tab.webView.canGoBack()) {
+                tab.webView.goBack()
+                return true
+            } else {
+                pauseWebViewMedia(tab.webView)
+                tab.isHomeVisible = true
+                syncActiveTabUi()
+                return true
+            }
+        }
+        return false
+    }
+
+    private fun currentTab(): TabSession? = tabs.getOrNull(activeTabIndex)
+
+    private fun View.applyBorderlessRipple() {
+        isClickable = true
+        isFocusable = true
+        val outVal = TypedValue()
+        if (context.theme.resolveAttribute(android.R.attr.selectableItemBackgroundBorderless, outVal, true)) {
+            setBackgroundResource(outVal.resourceId)
+        }
+    }
+
+    private fun toolbarVectorBtn(kind: ToolbarIconKind, widthDp: Int, contentDesc: String, onClick: () -> Unit): ImageView {
+        return ImageView(context).apply {
+            scaleType = ImageView.ScaleType.CENTER
+            setImageDrawable(createToolbarVectorDrawable(kind))
+            contentDescription = contentDesc
+            applyBorderlessRipple()
+            layoutParams = LinearLayout.LayoutParams(dp(widthDp), dp(44))
+            setOnClickListener { onClick() }
+        }
+    }
+
+    private fun createAddressActionDrawable(state: AddressActionState): Drawable {
+        return object : Drawable() {
+            private val strokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                style = Paint.Style.STROKE
+                strokeWidth = dpF(2.25f)
+                strokeCap = Paint.Cap.ROUND
+                strokeJoin = Paint.Join.ROUND
+                color = when (state) {
+                    AddressActionState.GO -> Color.parseColor("#18B368")
+                    AddressActionState.STOP -> Color.parseColor("#4E555B")
+                    AddressActionState.RELOAD -> Color.parseColor("#262B30")
+                }
+            }
+            private val fillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                style = Paint.Style.FILL
+                color = strokePaint.color
+                pathEffect = CornerPathEffect(dpF(0.75f))
+            }
+            private val goBgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                style = Paint.Style.FILL
+                color = Color.parseColor("#E3F7EC")
+            }
+            private val path = Path()
+            private val arcRect = RectF()
+
+            override fun getIntrinsicWidth(): Int = dp(24)
+            override fun getIntrinsicHeight(): Int = dp(24)
+
+            override fun draw(canvas: Canvas) {
+                val cx = bounds.exactCenterX()
+                val cy = bounds.exactCenterY()
+                when (state) {
+                    AddressActionState.RELOAD -> {
+                        // Crisp 22dp bold circular refresh icon centered at (cx, cy)
+                        val r = dpF(7.8f)
+                        arcRect.set(cx - r, cy - r, cx + r, cy + r)
+                        canvas.drawArc(arcRect, 42f, 273f, false, strokePaint)
+
+                        // Arrowhead at -45 deg (315 deg) pointing clockwise (+0.7071, +0.7071)
+                        val k = 0.70710677f
+                        val px = cx + r * k
+                        val py = cy - r * k
+                        val tx = k
+                        val ty = k
+                        val nx = k
+                        val ny = -k
+
+                        val tipX = px + tx * dpF(2.9f)
+                        val tipY = py + ty * dpF(2.9f)
+                        val backX = px - tx * dpF(1.6f)
+                        val backY = py - ty * dpF(1.6f)
+                        val wing = dpF(3.5f)
+
+                        path.reset()
+                        path.moveTo(tipX, tipY)
+                        path.lineTo(backX + nx * wing, backY + ny * wing)
+                        path.lineTo(backX - nx * wing, backY - ny * wing)
+                        path.close()
+                        canvas.drawPath(path, fillPaint)
+                    }
+                    AddressActionState.STOP -> {
+                        val half = dpF(6.4f)
+                        canvas.drawLine(cx - half, cy - half, cx + half, cy + half, strokePaint)
+                        canvas.drawLine(cx + half, cy - half, cx - half, cy + half, strokePaint)
+                    }
+                    AddressActionState.GO -> {
+                        canvas.drawCircle(cx, cy, dpF(14f), goBgPaint)
+                        val len = dpF(6.8f)
+                        val head = dpF(4.8f)
+                        canvas.drawLine(cx - len, cy, cx + len, cy, strokePaint)
+                        path.reset()
+                        path.moveTo(cx + len - head, cy - head)
+                        path.lineTo(cx + len + dpF(0.6f), cy)
+                        path.lineTo(cx + len - head, cy + head)
+                        canvas.drawPath(path, strokePaint)
+                    }
+                }
+            }
+
+            override fun setAlpha(alpha: Int) {
+                strokePaint.alpha = alpha
+                fillPaint.alpha = alpha
+            }
+
+            override fun setColorFilter(colorFilter: ColorFilter?) {
+                strokePaint.colorFilter = colorFilter
+                fillPaint.colorFilter = colorFilter
+            }
+
+            @Deprecated("Deprecated in Java")
+            override fun getOpacity(): Int = PixelFormat.TRANSLUCENT
+        }
+    }
+
+    private fun createToolbarVectorDrawable(kind: ToolbarIconKind): Drawable {
+        return object : Drawable() {
+            private val strokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                style = Paint.Style.STROKE
+                strokeWidth = dpF(2.0f)
+                strokeCap = Paint.Cap.ROUND
+                strokeJoin = Paint.Join.ROUND
+                color = Color.parseColor("#22262A")
+            }
+            private val fillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                style = Paint.Style.FILL
+                color = Color.parseColor("#22262A")
+            }
+            private val clearBgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                style = Paint.Style.FILL
+                color = Color.parseColor("#B6BDC6")
+            }
+            private val clearCrossPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                style = Paint.Style.STROKE
+                strokeWidth = dpF(1.7f)
+                strokeCap = Paint.Cap.ROUND
+                color = Color.WHITE
+            }
+            private val path = Path()
+
+            override fun getIntrinsicWidth(): Int = dp(24)
+            override fun getIntrinsicHeight(): Int = dp(24)
+
+            override fun draw(canvas: Canvas) {
+                val cx = bounds.exactCenterX()
+                val cy = bounds.exactCenterY()
+                when (kind) {
+                    ToolbarIconKind.HOME -> {
+                        val roofHalfW = dpF(9.2f)
+                        val bodyHalfW = dpF(6.8f)
+                        val topY = cy - dpF(8.2f)
+                        val eaveY = cy - dpF(0.8f)
+                        val botY = cy + dpF(8.0f)
+                        path.reset()
+                        path.moveTo(cx - roofHalfW, eaveY)
+                        path.lineTo(cx, topY)
+                        path.lineTo(cx + roofHalfW, eaveY)
+                        canvas.drawPath(path, strokePaint)
+
+                        path.reset()
+                        path.moveTo(cx - bodyHalfW, eaveY - dpF(1.2f))
+                        path.lineTo(cx - bodyHalfW, botY)
+                        path.lineTo(cx + bodyHalfW, botY)
+                        path.lineTo(cx + bodyHalfW, eaveY - dpF(1.2f))
+                        canvas.drawPath(path, strokePaint)
+                    }
+                    ToolbarIconKind.MORE_VERT -> {
+                        val r = dpF(1.9f)
+                        val gap = dpF(6.2f)
+                        canvas.drawCircle(cx, cy - gap, r, fillPaint)
+                        canvas.drawCircle(cx, cy, r, fillPaint)
+                        canvas.drawCircle(cx, cy + gap, r, fillPaint)
+                    }
+                    ToolbarIconKind.CLEAR_INPUT -> {
+                        canvas.drawCircle(cx, cy, dpF(8.2f), clearBgPaint)
+                        val d = dpF(3.3f)
+                        canvas.drawLine(cx - d, cy - d, cx + d, cy + d, clearCrossPaint)
+                        canvas.drawLine(cx + d, cy - d, cx - d, cy + d, clearCrossPaint)
+                    }
+                }
+            }
+
+            override fun setAlpha(alpha: Int) {
+                strokePaint.alpha = alpha
+                fillPaint.alpha = alpha
+            }
+
+            override fun setColorFilter(colorFilter: ColorFilter?) {
+                strokePaint.colorFilter = colorFilter
+                fillPaint.colorFilter = colorFilter
+            }
+
+            @Deprecated("Deprecated in Java")
+            override fun getOpacity(): Int = PixelFormat.TRANSLUCENT
+        }
+    }
+
+    private fun dp(v: Int): Int = (v * context.resources.displayMetrics.density).toInt()
+    private fun dpF(v: Float): Float = v * context.resources.displayMetrics.density
+}

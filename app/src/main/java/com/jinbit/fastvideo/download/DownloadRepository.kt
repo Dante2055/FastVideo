@@ -1,0 +1,298 @@
+package com.jinbit.fastvideo.download
+
+import android.content.Context
+import android.content.SharedPreferences
+import com.jinbit.fastvideo.model.BookmarkItem
+import com.jinbit.fastvideo.model.DownloadTask
+import com.jinbit.fastvideo.model.TaskStatus
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import org.json.JSONArray
+import org.json.JSONObject
+import java.io.File
+
+object DownloadRepository {
+    private lateinit var appContext: Context
+    private lateinit var prefs: SharedPreferences
+    private lateinit var tasksFile: File
+
+    private val _tasks = MutableStateFlow<List<DownloadTask>>(emptyList())
+    val tasks: StateFlow<List<DownloadTask>> = _tasks.asStateFlow()
+
+    private val _threadCount = MutableStateFlow(24)
+    val threadCount: StateFlow<Int> = _threadCount.asStateFlow()
+
+    fun init(context: Context) {
+        appContext = context.applicationContext
+        prefs = appContext.getSharedPreferences("fastvideo_prefs", Context.MODE_PRIVATE)
+        tasksFile = File(appContext.filesDir, "download_tasks.json")
+        _threadCount.value = prefs.getInt("hls_threads", 24).coerceIn(1, 32)
+        if (!prefs.getBoolean("adblock_reset_v120", false)) {
+            prefs.edit().putBoolean("adblock_enabled", true).putBoolean("adblock_reset_v120", true).apply()
+        }
+        com.jinbit.fastvideo.sniffer.AdBlocker.enabled = prefs.getBoolean("adblock_enabled", true)
+        loadTasks()
+    }
+
+    fun setAdBlockEnabled(enabled: Boolean) {
+        com.jinbit.fastvideo.sniffer.AdBlocker.enabled = enabled
+        prefs.edit().putBoolean("adblock_enabled", enabled).apply()
+    }
+
+    fun isStreamDirectMuxEnabled(): Boolean = prefs.getBoolean("stream_direct_mux", false)
+
+    fun setStreamDirectMuxEnabled(enabled: Boolean) {
+        prefs.edit().putBoolean("stream_direct_mux", enabled).apply()
+    }
+
+    fun isAutoRateLimitHealEnabled(): Boolean = prefs.getBoolean("auto_ratelimit_heal", true)
+
+    fun setAutoRateLimitHealEnabled(enabled: Boolean) {
+        prefs.edit().putBoolean("auto_ratelimit_heal", enabled).apply()
+    }
+
+    fun isDefaultSoftwareDecoder(): Boolean = prefs.getBoolean("player_default_sw", false)
+
+    fun setDefaultSoftwareDecoder(enabled: Boolean) {
+        prefs.edit().putBoolean("player_default_sw", enabled).apply()
+    }
+
+    fun getLongPressSpeed(): Int = prefs.getInt("player_longpress_speed", 3).let {
+        if (it in intArrayOf(2, 3, 4, 6)) it else 3
+    }
+
+    fun setLongPressSpeed(speed: Int) {
+        val valid = if (speed in intArrayOf(2, 3, 4, 6)) speed else 3
+        prefs.edit().putInt("player_longpress_speed", valid).apply()
+    }
+
+    fun isShortClipFilterEnabled(): Boolean = prefs.getBoolean("filter_short_clips", true)
+
+    fun setShortClipFilterEnabled(enabled: Boolean) {
+        prefs.edit().putBoolean("filter_short_clips", enabled).apply()
+    }
+
+    fun calculateReclaimableCacheBytes(): Long {
+        val activeIds = _tasks.value
+            .filter { it.status != TaskStatus.COMPLETED }
+            .mapTo(HashSet()) { "hls_work_${it.id}" }
+        var total = 0L
+        val children = appContext.cacheDir.listFiles() ?: return 0L
+        for (f in children) {
+            if (f.name == "video_thumbs") continue
+            if (f.name.startsWith("hls_work_") && f.name in activeIds) continue
+            total += dirOrFileSize(f)
+        }
+        return total
+    }
+
+    fun clearReclaimableCache(): Long {
+        val before = calculateReclaimableCacheBytes()
+        val activeIds = _tasks.value
+            .filter { it.status != TaskStatus.COMPLETED }
+            .mapTo(HashSet()) { "hls_work_${it.id}" }
+        val children = appContext.cacheDir.listFiles() ?: return 0L
+        for (f in children) {
+            if (f.name == "video_thumbs") continue
+            if (f.name.startsWith("hls_work_") && f.name in activeIds) continue
+            f.deleteRecursively()
+        }
+        return before
+    }
+
+    private fun dirOrFileSize(file: File): Long {
+        if (!file.exists()) return 0L
+        if (file.isFile) return file.length()
+        var sum = 0L
+        file.listFiles()?.forEach { sum += dirOrFileSize(it) }
+        return sum
+    }
+
+    fun setThreadCount(count: Int) {
+        val c = count.coerceIn(1, 32)
+        _threadCount.value = c
+        prefs.edit().putInt("hls_threads", c).apply()
+    }
+
+    @Synchronized
+    fun upsertTask(task: DownloadTask, persist: Boolean = true) {
+        val list = _tasks.value.toMutableList()
+        val idx = list.indexOfFirst { it.id == task.id }
+        val fresh = task.copy()
+        if (idx >= 0) {
+            list[idx] = fresh
+        } else {
+            list.add(0, fresh)
+        }
+        _tasks.value = list.toList()
+        if (persist) saveTasksLocked(list)
+    }
+
+    @Synchronized
+    fun updateTask(taskId: String, persist: Boolean = true, transform: (DownloadTask) -> DownloadTask): DownloadTask? {
+        val list = _tasks.value.toMutableList()
+        val idx = list.indexOfFirst { it.id == taskId }
+        if (idx < 0) return null
+        val updated = transform(list[idx])
+        list[idx] = updated
+        _tasks.value = list.toList()
+        if (persist) saveTasksLocked(list)
+        return updated
+    }
+
+    @Synchronized
+    fun removeTask(taskId: String, deleteFile: Boolean) {
+        val list = _tasks.value.toMutableList()
+        val removed = list.firstOrNull { it.id == taskId }
+        list.removeAll { it.id == taskId }
+        _tasks.value = list
+        saveTasksLocked(list)
+        if (deleteFile && removed != null) {
+            File(removed.targetPath).delete()
+            File("${removed.targetPath}.part").delete()
+            HlsMuxDownloader.taskCacheDir(appContext, taskId).deleteRecursively()
+        } else if (removed != null && removed.status != TaskStatus.COMPLETED) {
+            HlsMuxDownloader.taskCacheDir(appContext, taskId).deleteRecursively()
+        }
+    }
+
+    fun getTask(taskId: String): DownloadTask? = _tasks.value.firstOrNull { it.id == taskId }
+
+    fun saveResumePosition(key: String, positionMs: Long) {
+        prefs.edit().putLong("pos_${key.hashCode()}", positionMs).apply()
+    }
+
+    fun getResumePosition(key: String): Long {
+        return prefs.getLong("pos_${key.hashCode()}", 0L)
+    }
+
+    fun getPlayerLoopMode(): Int = prefs.getInt("player_loop_mode", 1).coerceIn(0, 2)
+
+    fun setPlayerLoopMode(modeOrdinal: Int) {
+        prefs.edit().putInt("player_loop_mode", modeOrdinal.coerceIn(0, 2)).apply()
+    }
+
+    fun getPlayerPlaylistSort(): Int = prefs.getInt("player_playlist_sort", 0).coerceIn(0, 2)
+
+    fun setPlayerPlaylistSort(modeOrdinal: Int) {
+        prefs.edit().putInt("player_playlist_sort", modeOrdinal.coerceIn(0, 2)).apply()
+    }
+
+    fun getBookmarks(): List<BookmarkItem> {
+        val raw = prefs.getString("bookmarks_json", null)
+        if (raw.isNullOrBlank()) {
+            val defaults = listOf(
+                BookmarkItem("Bilibili", "https://m.bilibili.com"),
+                BookmarkItem("YouTube", "https://m.youtube.com"),
+                BookmarkItem("Google", "https://www.google.com"),
+                BookmarkItem("DuckDuckGo", "https://duckduckgo.com")
+            )
+            saveBookmarks(defaults)
+            return defaults
+        }
+        return try {
+            val arr = JSONArray(raw)
+            buildList {
+                for (i in 0 until arr.length()) {
+                    val o = arr.getJSONObject(i)
+                    add(BookmarkItem(o.optString("title"), o.optString("url")))
+                }
+            }
+        } catch (_: Exception) {
+            emptyList()
+        }
+    }
+
+    fun saveBookmarks(items: List<BookmarkItem>) {
+        val arr = JSONArray()
+        for (b in items) {
+            arr.put(JSONObject().put("title", b.title).put("url", b.url))
+        }
+        prefs.edit().putString("bookmarks_json", arr.toString()).apply()
+    }
+
+    @Synchronized
+    private fun loadTasks() {
+        if (!tasksFile.exists()) return
+        try {
+            val arr = JSONArray(tasksFile.readText())
+            val list = ArrayList<DownloadTask>(arr.length())
+            for (i in 0 until arr.length()) {
+                val o = arr.getJSONObject(i)
+                val hdrObj = o.optJSONObject("headers")
+                val hdrs = LinkedHashMap<String, String>()
+                if (hdrObj != null) {
+                    val keys = hdrObj.keys()
+                    while (keys.hasNext()) {
+                        val k = keys.next()
+                        hdrs[k] = hdrObj.optString(k)
+                    }
+                }
+                var status = try {
+                    TaskStatus.valueOf(o.optString("status", "PAUSED"))
+                } catch (_: Exception) {
+                    TaskStatus.PAUSED
+                }
+                if (status == TaskStatus.DOWNLOADING || status == TaskStatus.MUXING || status == TaskStatus.QUEUED) {
+                    status = TaskStatus.PAUSED
+                }
+                val tgtPath = o.getString("targetPath")
+                val tgtFile = File(tgtPath)
+                if (status != TaskStatus.COMPLETED && tgtFile.exists() && tgtFile.length() > 0L) {
+                    status = TaskStatus.COMPLETED
+                }
+                list.add(
+                    DownloadTask(
+                        id = o.getString("id"),
+                        title = o.optString("title"),
+                        resolutionLabel = o.optString("resolutionLabel"),
+                        sourceUrl = o.getString("sourceUrl"),
+                        isHls = o.optBoolean("isHls", true),
+                        headers = hdrs,
+                        targetPath = tgtPath,
+                        status = status,
+                        totalSegments = o.optInt("totalSegments", 0),
+                        completedSegments = o.optInt("completedSegments", 0),
+                        downloadedBytes = if (status == TaskStatus.COMPLETED && tgtFile.exists()) tgtFile.length() else o.optLong("downloadedBytes", 0L),
+                        totalBytes = if (status == TaskStatus.COMPLETED && tgtFile.exists()) tgtFile.length() else o.optLong("totalBytes", 0L),
+                        speedBytesPerSec = 0L,
+                        errorMessage = if (status == TaskStatus.COMPLETED) "" else o.optString("errorMessage", ""),
+                        createdAt = o.optLong("createdAt", System.currentTimeMillis())
+                    )
+                )
+            }
+            _tasks.value = list
+        } catch (_: Exception) {
+        }
+    }
+
+    private fun saveTasksLocked(list: List<DownloadTask>) {
+        try {
+            val arr = JSONArray()
+            for (t in list) {
+                val hdrObj = JSONObject()
+                t.headers.forEach { (k, v) -> hdrObj.put(k, v) }
+                arr.put(
+                    JSONObject()
+                        .put("id", t.id)
+                        .put("title", t.title)
+                        .put("resolutionLabel", t.resolutionLabel)
+                        .put("sourceUrl", t.sourceUrl)
+                        .put("isHls", t.isHls)
+                        .put("headers", hdrObj)
+                        .put("targetPath", t.targetPath)
+                        .put("status", t.status.name)
+                        .put("totalSegments", t.totalSegments)
+                        .put("completedSegments", t.completedSegments)
+                        .put("downloadedBytes", t.downloadedBytes)
+                        .put("totalBytes", t.totalBytes)
+                        .put("errorMessage", t.errorMessage)
+                        .put("createdAt", t.createdAt)
+                )
+            }
+            tasksFile.writeText(arr.toString())
+        } catch (_: Exception) {
+        }
+    }
+}

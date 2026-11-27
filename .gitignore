@@ -1,0 +1,23 @@
+# Gradle & Kotlin build outputs
+.gradle/
+.kotlin/
+build/
+app/build/
+
+# Local environment & IDE files
+local.properties
+.idea/
+*.iml
+.DS_Store
+
+# Signing keys & credentials (never commit private keys)
+keystore/
+keystore.properties
+*.jks
+*.keystore
+
+# Compiled packages & local design scratch files
+*.apk
+*.aab
+*.idsig
+art/

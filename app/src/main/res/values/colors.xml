@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="brand_green">#18B368</color>
+    <color name="brand_green_dark">#118E51</color>
+    <color name="brand_green_light">#E8F8F0</color>
+    <color name="bg_page">#F5F7FA</color>
+    <color name="bg_surface">#FFFFFF</color>
+    <color name="text_primary">#1A1D1F</color>
+    <color name="text_secondary">#6F767E</color>
+    <color name="divider">#ECEEF2</color>
+    <color name="drawer_scrim">#66000000</color>
+    <color name="ic_launcher_bg">#03100C</color>
+</resources>
