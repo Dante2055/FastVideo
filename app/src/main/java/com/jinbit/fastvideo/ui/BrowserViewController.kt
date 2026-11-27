@@ -524,9 +524,19 @@ class BrowserViewController(
         }, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
 
         bmHeader.addView(TextView(context).apply {
+            text = "⇅ 排序管理"
+            setTextColor(Color.parseColor("#6F767E"))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.8f)
+            setPadding(dp(8), dp(4), dp(12), dp(4))
+            setOnClickListener { showBookmarksListDialog() }
+        })
+
+        bmHeader.addView(TextView(context).apply {
             text = "+ 添加书签"
             setTextColor(Color.parseColor("#18B368"))
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+            typeface = Typeface.DEFAULT_BOLD
+            setPadding(dp(4), dp(4), dp(2), dp(4))
             setOnClickListener { showAddBookmarkDialog("", "") }
         })
         col.addView(bmHeader, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
@@ -562,29 +572,11 @@ class BrowserViewController(
                 isFocusable = true
                 setOnClickListener { loadUrlInActiveTab(item.url) }
                 setOnLongClickListener {
-                    AlertDialog.Builder(context)
-                        .setTitle(item.title)
-                        .setMessage("要删除该书签吗？\n${item.url}")
-                        .setPositiveButton("删除") { _, _ ->
-                            val next = items.toMutableList().also { it.removeAt(idx) }
-                            DownloadRepository.saveBookmarks(next)
-                            refreshBookmarksGrid()
-                        }
-                        .setNegativeButton("取消", null)
-                        .show()
+                    showBookmarkQuickActionDialog(items, idx)
                     true
                 }
             }
-            val lowerUrl = item.url.lowercase()
-            val badgeHex = when {
-                lowerUrl.contains("bing") -> "#0284C7"
-                lowerUrl.contains("duckduckgo") -> "#EA580C"
-                lowerUrl.contains("google") -> "#2563EB"
-                lowerUrl.contains("bilibili") -> "#FB7185"
-                lowerUrl.contains("youtube") -> "#DC2626"
-                lowerUrl.contains("cctv") -> "#E11D48"
-                else -> brandPalette[kotlin.math.abs(item.url.hashCode()) % brandPalette.size]
-            }
+            val badgeHex = BrowserSheets.bookmarkBadgeHex(item.url)
             val badge = TextView(context).apply {
                 text = item.title.trim().take(1).uppercase()
                 setTextColor(Color.WHITE)
@@ -1314,53 +1306,84 @@ class BrowserViewController(
         )
     }
 
-    private fun showAddBookmarkDialog(defaultTitle: String, defaultUrl: String) {
-        val layout = LinearLayout(context).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding(dp(20), dp(12), dp(20), dp(4))
+    private fun showBookmarkQuickActionDialog(items: List<BookmarkItem>, idx: Int) {
+        if (idx !in items.indices) return
+        val item = items[idx]
+        val actions = ArrayList<Pair<String, () -> Unit>>()
+        if (idx > 0) {
+            actions.add("置顶到第一位" to {
+                val next = items.toMutableList()
+                val moved = next.removeAt(idx)
+                next.add(0, moved)
+                DownloadRepository.saveBookmarks(next)
+                refreshBookmarksGrid()
+                Toast.makeText(context, "已置顶：${item.title}", Toast.LENGTH_SHORT).show()
+            })
+            actions.add("前移一位" to {
+                val next = items.toMutableList()
+                java.util.Collections.swap(next, idx, idx - 1)
+                DownloadRepository.saveBookmarks(next)
+                refreshBookmarksGrid()
+            })
         }
-        val etTitle = EditText(context).apply {
-            hint = "书签名称"
-            setText(defaultTitle)
+        if (idx < items.lastIndex) {
+            actions.add("后移一位" to {
+                val next = items.toMutableList()
+                java.util.Collections.swap(next, idx, idx + 1)
+                DownloadRepository.saveBookmarks(next)
+                refreshBookmarksGrid()
+            })
         }
-        val etUrl = EditText(context).apply {
-            hint = "网址 (https://...)"
-            setText(defaultUrl)
-        }
-        layout.addView(etTitle)
-        layout.addView(etUrl)
-
-        AlertDialog.Builder(context)
-            .setTitle("添加书签")
-            .setView(layout)
-            .setPositiveButton("保存") { _, _ ->
-                val t = etTitle.text?.toString()?.trim().orEmpty()
-                val u = etUrl.text?.toString()?.trim().orEmpty()
-                if (u.isNotBlank()) {
-                    val list = DownloadRepository.getBookmarks().toMutableList()
-                    list.add(BookmarkItem(t.ifBlank { u }, if (u.startsWith("http")) u else "https://$u"))
-                    DownloadRepository.saveBookmarks(list)
+        actions.add("编辑名称或网址" to {
+            BrowserSheets.showEditBookmarkDialog(context, item) { updated ->
+                val next = items.toMutableList()
+                if (idx in next.indices) {
+                    next[idx] = updated
+                    DownloadRepository.saveBookmarks(next)
                     refreshBookmarksGrid()
-                    Toast.makeText(context, "书签已保存", Toast.LENGTH_SHORT).show()
                 }
             }
-            .setNegativeButton("取消", null)
+        })
+        actions.add("打开拖拽自由排序面板" to {
+            showBookmarksListDialog()
+        })
+        actions.add("删除该书签" to {
+            val next = items.toMutableList().also { it.removeAt(idx) }
+            DownloadRepository.saveBookmarks(next)
+            refreshBookmarksGrid()
+            Toast.makeText(context, "已删除：${item.title}", Toast.LENGTH_SHORT).show()
+        })
+
+        AlertDialog.Builder(context)
+            .setTitle(item.title)
+            .setItems(actions.map { it.first }.toTypedArray()) { _, which ->
+                actions[which].second.invoke()
+            }
             .show()
     }
 
-    private fun showBookmarksListDialog() {
-        val list = DownloadRepository.getBookmarks()
-        if (list.isEmpty()) {
-            Toast.makeText(context, "暂无书签", Toast.LENGTH_SHORT).show()
-            return
+    private fun showAddBookmarkDialog(defaultTitle: String, defaultUrl: String) {
+        BrowserSheets.showEditBookmarkDialog(
+            context = context,
+            initial = null,
+            dialogTitle = "添加书签",
+            defaultTitle = defaultTitle,
+            defaultUrl = defaultUrl
+        ) { created ->
+            val list = DownloadRepository.getBookmarks().toMutableList()
+            list.add(created)
+            DownloadRepository.saveBookmarks(list)
+            refreshBookmarksGrid()
+            Toast.makeText(context, "书签已保存", Toast.LENGTH_SHORT).show()
         }
-        val names = list.map { "${it.title}\n${it.url}" }.toTypedArray()
-        AlertDialog.Builder(context)
-            .setTitle("书签列表（长按起始页图标可删除）")
-            .setItems(names) { _, which ->
-                loadUrlInActiveTab(list[which].url)
-            }
-            .show()
+    }
+
+    private fun showBookmarksListDialog() {
+        BrowserSheets.showBookmarkManagerSheet(
+            context = context,
+            onOpenUrl = { url -> loadUrlInActiveTab(url) },
+            onBookmarksChanged = { refreshBookmarksGrid() }
+        )
     }
 
     fun handleBackPressed(): Boolean {

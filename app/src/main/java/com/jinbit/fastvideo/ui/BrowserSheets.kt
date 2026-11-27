@@ -1,5 +1,6 @@
 package com.jinbit.fastvideo.ui
 
+import android.annotation.SuppressLint
 import android.content.Context
 import android.content.res.ColorStateList
 import android.graphics.Canvas
@@ -12,12 +13,15 @@ import android.graphics.RectF
 import android.graphics.Typeface
 import android.graphics.drawable.Drawable
 import android.graphics.drawable.GradientDrawable
+import android.text.TextUtils
 import android.util.TypedValue
 import android.view.Gravity
+import android.view.MotionEvent
 import android.view.View
 import android.view.ViewGroup
 import android.view.ViewGroup.LayoutParams.MATCH_PARENT
 import android.view.ViewGroup.LayoutParams.WRAP_CONTENT
+import android.widget.EditText
 import android.widget.FrameLayout
 import android.widget.ImageView
 import android.widget.LinearLayout
@@ -28,18 +32,24 @@ import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.widget.SwitchCompat
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowInsetsCompat
+import androidx.recyclerview.widget.ItemTouchHelper
+import androidx.recyclerview.widget.LinearLayoutManager
+import androidx.recyclerview.widget.RecyclerView
 import com.google.android.material.bottomsheet.BottomSheetBehavior
 import com.google.android.material.bottomsheet.BottomSheetDialog
 import com.jinbit.fastvideo.R
 import com.jinbit.fastvideo.download.DownloadRepository
+import com.jinbit.fastvideo.model.BookmarkItem
 import com.jinbit.fastvideo.model.StoragePaths
 import com.jinbit.fastvideo.sniffer.AdBlocker
+import java.util.Collections
 
 object BrowserSheets {
 
     private enum class SheetIconKind {
         STAR, BOOKMARKS, SHIELD, BROOM, SETTINGS,
-        THREADS, STREAM_MUX, SELF_HEAL, CHIP_DECODER, LOOP, SPEED_BOLT, FILTER
+        THREADS, STREAM_MUX, SELF_HEAL, CHIP_DECODER, LOOP, SPEED_BOLT, FILTER,
+        PIN_TOP, EDIT_PEN, DELETE_TRASH, DRAG_HANDLE
     }
 
     fun showBrowserMenuSheet(
@@ -94,8 +104,8 @@ object BrowserSheets {
                 iconKind = SheetIconKind.BOOKMARKS,
                 iconTint = "#3B82F6",
                 iconBg = "#DBEAFE",
-                title = "管理书签",
-                subtitle = "查看或快速跳转已收藏网站",
+                title = "管理书签与排序",
+                subtitle = "按住上下拖拽自由排序、置顶、修改或快速跳转",
                 trailingValue = "${bookmarkCount} 个"
             ) {
                 dialog.dismiss()
@@ -429,6 +439,432 @@ object BrowserSheets {
         dialog.show()
     }
 
+    fun bookmarkBadgeHex(url: String): String {
+        val brandPalette = arrayOf(
+            "#18B368", "#3B82F6", "#F97316", "#EC4899",
+            "#8B5CF6", "#0EA5E9", "#E11D48", "#14B8A6"
+        )
+        val lowerUrl = url.lowercase()
+        return when {
+            lowerUrl.contains("bing") -> "#0284C7"
+            lowerUrl.contains("duckduckgo") -> "#EA580C"
+            lowerUrl.contains("google") -> "#2563EB"
+            lowerUrl.contains("bilibili") -> "#FB7185"
+            lowerUrl.contains("youtube") -> "#DC2626"
+            lowerUrl.contains("cctv") -> "#E11D48"
+            else -> brandPalette[kotlin.math.abs(url.hashCode()) % brandPalette.size]
+        }
+    }
+
+    fun showEditBookmarkDialog(
+        context: Context,
+        initial: BookmarkItem?,
+        dialogTitle: String = if (initial == null) "添加书签" else "编辑书签",
+        defaultTitle: String = initial?.title.orEmpty(),
+        defaultUrl: String = initial?.url.orEmpty(),
+        onSaved: (BookmarkItem) -> Unit
+    ) {
+        val layout = LinearLayout(context).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(20, context), dp(14, context), dp(20, context), dp(4, context))
+        }
+
+        fun styledField(hintText: String, valueText: String): EditText {
+            return EditText(context).apply {
+                hint = hintText
+                setText(valueText)
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
+                setTextColor(Color.parseColor("#1A1D1F"))
+                setHintTextColor(Color.parseColor("#8A9099"))
+                isSingleLine = true
+                setPadding(dp(14, context), dp(10, context), dp(14, context), dp(10, context))
+                background = GradientDrawable().apply {
+                    setColor(Color.parseColor("#F4F6F9"))
+                    cornerRadius = dp(12, context).toFloat()
+                    setStroke(dp(1, context), Color.parseColor("#E3E8EF"))
+                }
+            }
+        }
+
+        val etTitle = styledField("书签名称（例如：Bilibili）", defaultTitle)
+        val etUrl = styledField("网址 (https://...)", defaultUrl)
+        layout.addView(etTitle, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
+        layout.addView(etUrl, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply {
+            topMargin = dp(10, context)
+        })
+
+        AlertDialog.Builder(context)
+            .setTitle(dialogTitle)
+            .setView(layout)
+            .setPositiveButton("保存") { _, _ ->
+                val t = etTitle.text?.toString()?.trim().orEmpty()
+                val u = etUrl.text?.toString()?.trim().orEmpty()
+                if (u.isBlank()) {
+                    Toast.makeText(context, "请输入网址", Toast.LENGTH_SHORT).show()
+                    return@setPositiveButton
+                }
+                val normalizedUrl = if (u.startsWith("http://") || u.startsWith("https://")) u else "https://$u"
+                onSaved(BookmarkItem(t.ifBlank { normalizedUrl }, normalizedUrl))
+            }
+            .setNegativeButton("取消", null)
+            .show()
+    }
+
+    fun showBookmarkManagerSheet(
+        context: Context,
+        onOpenUrl: (String) -> Unit,
+        onBookmarksChanged: () -> Unit
+    ) {
+        val dialog = BottomSheetDialog(context, R.style.SniffBottomSheetDialog)
+        val outer = LinearLayout(context).apply {
+            orientation = LinearLayout.VERTICAL
+            setBackgroundResource(R.drawable.bg_sniff_sheet)
+            setPadding(0, dp(10, context), 0, 0)
+        }
+        applyBottomNavInsets(outer, context)
+        outer.addView(buildDragHandle(context))
+
+        val headerRow = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(20, context), dp(6, context), dp(16, context), dp(8, context))
+        }
+        val titleCol = LinearLayout(context).apply {
+            orientation = LinearLayout.VERTICAL
+        }
+        titleCol.addView(TextView(context).apply {
+            text = "管理书签与排序"
+            setTextColor(Color.parseColor("#1A1D1F"))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 17.5f)
+            typeface = Typeface.DEFAULT_BOLD
+        })
+        titleCol.addView(TextView(context).apply {
+            text = "按住右侧 ≡ 上下拖动自由排序 · 点击书签直接访问"
+            setTextColor(Color.parseColor("#7A828C"))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
+            setPadding(0, dp(2, context), 0, 0)
+        })
+
+        val btnAdd = TextView(context).apply {
+            text = "+ 新增"
+            setTextColor(Color.parseColor("#18B368"))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+            typeface = Typeface.DEFAULT_BOLD
+            setPadding(dp(12, context), dp(6, context), dp(12, context), dp(6, context))
+            background = GradientDrawable().apply {
+                setColor(Color.parseColor("#E6F8EE"))
+                cornerRadius = dp(16, context).toFloat()
+            }
+        }
+        val btnDone = TextView(context).apply {
+            text = "完成"
+            setTextColor(Color.parseColor("#1A1D1F"))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
+            typeface = Typeface.DEFAULT_BOLD
+            setPadding(dp(12, context), dp(6, context), dp(6, context), dp(6, context))
+            setOnClickListener { dialog.dismiss() }
+        }
+        headerRow.addView(titleCol, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
+        headerRow.addView(btnAdd)
+        headerRow.addView(btnDone, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply {
+            leftMargin = dp(4, context)
+        })
+        outer.addView(headerRow)
+
+        val data = DownloadRepository.getBookmarks().toMutableList()
+        val emptyView = TextView(context).apply {
+            text = "暂无书签，点击右上角「+ 新增」添加"
+            setTextColor(Color.parseColor("#8A9099"))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f)
+            gravity = Gravity.CENTER
+            setPadding(dp(20, context), dp(36, context), dp(20, context), dp(36, context))
+        }
+
+        val maxRvHeight = (context.resources.displayMetrics.heightPixels * 0.62f).toInt()
+        val rv = object : RecyclerView(context) {
+            override fun onMeasure(widthSpec: Int, heightSpec: Int) {
+                val cappedSpec = MeasureSpec.makeMeasureSpec(maxRvHeight, MeasureSpec.AT_MOST)
+                super.onMeasure(widthSpec, cappedSpec)
+            }
+        }.apply {
+            layoutManager = LinearLayoutManager(context)
+            setPadding(dp(16, context), dp(4, context), dp(16, context), dp(16, context))
+            clipToPadding = false
+            overScrollMode = View.OVER_SCROLL_NEVER
+        }
+
+        fun syncEmptyState() {
+            emptyView.visibility = if (data.isEmpty()) View.VISIBLE else View.GONE
+            rv.visibility = if (data.isEmpty()) View.GONE else View.VISIBLE
+        }
+
+        fun persistNow() {
+            DownloadRepository.saveBookmarks(data)
+            onBookmarksChanged()
+            syncEmptyState()
+        }
+
+        var touchHelperRef: ItemTouchHelper? = null
+
+        class BookmarkVH(
+            val card: LinearLayout,
+            val badge: TextView,
+            val tvTitle: TextView,
+            val tvUrl: TextView,
+            val textZone: LinearLayout,
+            val btnPinTop: ImageView,
+            val btnEdit: ImageView,
+            val btnDelete: ImageView,
+            val dragGrip: ImageView
+        ) : RecyclerView.ViewHolder(card)
+
+        val adapter = object : RecyclerView.Adapter<BookmarkVH>() {
+            override fun onCreateViewHolder(parent: ViewGroup, viewType: Int): BookmarkVH {
+                val card = LinearLayout(context).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    gravity = Gravity.CENTER_VERTICAL
+                    setPadding(dp(12, context), dp(10, context), dp(6, context), dp(10, context))
+                    background = GradientDrawable().apply {
+                        setColor(Color.WHITE)
+                        cornerRadius = dp(14, context).toFloat()
+                        setStroke(dp(1, context), Color.parseColor("#ECEFF3"))
+                    }
+                    layoutParams = RecyclerView.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply {
+                        topMargin = dp(4, context)
+                        bottomMargin = dp(4, context)
+                    }
+                }
+
+                val badge = TextView(context).apply {
+                    setTextColor(Color.WHITE)
+                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f)
+                    typeface = Typeface.DEFAULT_BOLD
+                    includeFontPadding = false
+                    gravity = Gravity.CENTER
+                }
+                card.addView(badge, LinearLayout.LayoutParams(dp(38, context), dp(38, context)))
+
+                val textZone = LinearLayout(context).apply {
+                    orientation = LinearLayout.VERTICAL
+                    setPadding(dp(11, context), 0, dp(6, context), 0)
+                    isClickable = true
+                    isFocusable = true
+                    val outVal = TypedValue()
+                    if (context.theme.resolveAttribute(android.R.attr.selectableItemBackground, outVal, true)) {
+                        setBackgroundResource(outVal.resourceId)
+                    }
+                }
+                val tvTitle = TextView(context).apply {
+                    setTextColor(Color.parseColor("#1A1D1F"))
+                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 14.2f)
+                    typeface = Typeface.DEFAULT_BOLD
+                    maxLines = 1
+                    ellipsize = TextUtils.TruncateAt.END
+                }
+                val tvUrl = TextView(context).apply {
+                    setTextColor(Color.parseColor("#7A828C"))
+                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.2f)
+                    maxLines = 1
+                    ellipsize = TextUtils.TruncateAt.END
+                    setPadding(0, dp(2, context), 0, 0)
+                }
+                textZone.addView(tvTitle)
+                textZone.addView(tvUrl)
+                card.addView(textZone, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
+
+                fun iconBtn(kind: SheetIconKind, colorHex: String, wDp: Int = 32): ImageView {
+                    return ImageView(context).apply {
+                        scaleType = ImageView.ScaleType.CENTER
+                        setImageDrawable(createSheetVectorDrawable(context, kind, Color.parseColor(colorHex)))
+                        val outVal = TypedValue()
+                        if (context.theme.resolveAttribute(android.R.attr.selectableItemBackgroundBorderless, outVal, true)) {
+                            setBackgroundResource(outVal.resourceId)
+                        }
+                        layoutParams = LinearLayout.LayoutParams(dp(wDp, context), dp(38, context))
+                    }
+                }
+
+                val btnPinTop = iconBtn(SheetIconKind.PIN_TOP, "#18B368", 32)
+                val btnEdit = iconBtn(SheetIconKind.EDIT_PEN, "#475569", 32)
+                val btnDelete = iconBtn(SheetIconKind.DELETE_TRASH, "#EF4444", 32)
+                val dragGrip = iconBtn(SheetIconKind.DRAG_HANDLE, "#94A3B8", 36)
+
+                card.addView(btnPinTop)
+                card.addView(btnEdit)
+                card.addView(btnDelete)
+                card.addView(dragGrip)
+
+                return BookmarkVH(card, badge, tvTitle, tvUrl, textZone, btnPinTop, btnEdit, btnDelete, dragGrip)
+            }
+
+            @SuppressLint("ClickableViewAccessibility")
+            override fun onBindViewHolder(holder: BookmarkVH, position: Int) {
+                val item = data[position]
+                holder.badge.text = item.title.trim().take(1).uppercase().ifBlank { "★" }
+                holder.badge.background = GradientDrawable().apply {
+                    shape = GradientDrawable.RECTANGLE
+                    cornerRadius = dp(11, context).toFloat()
+                    setColor(Color.parseColor(bookmarkBadgeHex(item.url)))
+                }
+                holder.tvTitle.text = item.title
+                holder.tvUrl.text = item.url
+
+                holder.btnPinTop.visibility = if (position == 0) View.INVISIBLE else View.VISIBLE
+                holder.btnPinTop.isEnabled = position > 0
+
+                holder.textZone.setOnClickListener {
+                    val pos = holder.bindingAdapterPosition
+                    if (pos in data.indices) {
+                        dialog.dismiss()
+                        onOpenUrl(data[pos].url)
+                    }
+                }
+
+                holder.btnPinTop.setOnClickListener {
+                    val pos = holder.bindingAdapterPosition
+                    if (pos > 0 && pos < data.size) {
+                        val moved = data.removeAt(pos)
+                        data.add(0, moved)
+                        notifyItemMoved(pos, 0)
+                        notifyItemRangeChanged(0, pos + 1)
+                        rv.scrollToPosition(0)
+                        persistNow()
+                        Toast.makeText(context, "已置顶：${moved.title}", Toast.LENGTH_SHORT).show()
+                    }
+                }
+
+                holder.btnEdit.setOnClickListener {
+                    val pos = holder.bindingAdapterPosition
+                    if (pos in data.indices) {
+                        showEditBookmarkDialog(context, data[pos]) { updated ->
+                            if (pos in data.indices) {
+                                data[pos] = updated
+                                notifyItemChanged(pos)
+                                persistNow()
+                            }
+                        }
+                    }
+                }
+
+                holder.btnDelete.setOnClickListener {
+                    val pos = holder.bindingAdapterPosition
+                    if (pos in data.indices) {
+                        val target = data[pos]
+                        AlertDialog.Builder(context)
+                            .setTitle("删除书签")
+                            .setMessage("确定删除「${target.title}」吗？")
+                            .setPositiveButton("删除") { _, _ ->
+                                val curPos = holder.bindingAdapterPosition
+                                if (curPos in data.indices) {
+                                    data.removeAt(curPos)
+                                    notifyItemRemoved(curPos)
+                                    notifyItemRangeChanged(0, data.size)
+                                    persistNow()
+                                }
+                            }
+                            .setNegativeButton("取消", null)
+                            .show()
+                    }
+                }
+
+                holder.dragGrip.setOnTouchListener { v, event ->
+                    if (event.actionMasked == MotionEvent.ACTION_DOWN) {
+                        v.parent?.requestDisallowInterceptTouchEvent(true)
+                        touchHelperRef?.startDrag(holder)
+                    }
+                    false
+                }
+            }
+
+            override fun getItemCount(): Int = data.size
+        }
+
+        val callback = object : ItemTouchHelper.SimpleCallback(
+            ItemTouchHelper.UP or ItemTouchHelper.DOWN,
+            0
+        ) {
+            override fun isLongPressDragEnabled(): Boolean = true
+
+            override fun onMove(
+                recyclerView: RecyclerView,
+                viewHolder: RecyclerView.ViewHolder,
+                target: RecyclerView.ViewHolder
+            ): Boolean {
+                val fromPos = viewHolder.bindingAdapterPosition
+                val toPos = target.bindingAdapterPosition
+                if (fromPos !in data.indices || toPos !in data.indices || fromPos == toPos) {
+                    return false
+                }
+                if (fromPos < toPos) {
+                    for (i in fromPos until toPos) {
+                        Collections.swap(data, i, i + 1)
+                    }
+                } else {
+                    for (i in fromPos downTo toPos + 1) {
+                        Collections.swap(data, i, i - 1)
+                    }
+                }
+                adapter.notifyItemMoved(fromPos, toPos)
+                DownloadRepository.saveBookmarks(data)
+                onBookmarksChanged()
+                return true
+            }
+
+            override fun onSwiped(viewHolder: RecyclerView.ViewHolder, direction: Int) {}
+
+            override fun onSelectedChanged(viewHolder: RecyclerView.ViewHolder?, actionState: Int) {
+                super.onSelectedChanged(viewHolder, actionState)
+                if (actionState == ItemTouchHelper.ACTION_STATE_DRAG && viewHolder is BookmarkVH) {
+                    viewHolder.card.elevation = dp(8, context).toFloat()
+                    viewHolder.card.scaleX = 1.02f
+                    viewHolder.card.scaleY = 1.02f
+                    viewHolder.card.background = GradientDrawable().apply {
+                        setColor(Color.parseColor("#F4FBF7"))
+                        cornerRadius = dp(14, context).toFloat()
+                        setStroke(dp(1, context), Color.parseColor("#18B368"))
+                    }
+                }
+            }
+
+            override fun clearView(recyclerView: RecyclerView, viewHolder: RecyclerView.ViewHolder) {
+                super.clearView(recyclerView, viewHolder)
+                if (viewHolder is BookmarkVH) {
+                    viewHolder.card.elevation = 0f
+                    viewHolder.card.scaleX = 1f
+                    viewHolder.card.scaleY = 1f
+                    viewHolder.card.background = GradientDrawable().apply {
+                        setColor(Color.WHITE)
+                        cornerRadius = dp(14, context).toFloat()
+                        setStroke(dp(1, context), Color.parseColor("#ECEFF3"))
+                    }
+                }
+                adapter.notifyItemRangeChanged(0, data.size)
+            }
+        }
+
+        val itemTouchHelper = ItemTouchHelper(callback)
+        touchHelperRef = itemTouchHelper
+        rv.adapter = adapter
+        itemTouchHelper.attachToRecyclerView(rv)
+
+        btnAdd.setOnClickListener {
+            showEditBookmarkDialog(context, null) { created ->
+                data.add(created)
+                adapter.notifyItemInserted(data.lastIndex)
+                rv.scrollToPosition(data.lastIndex)
+                persistNow()
+            }
+        }
+
+        syncEmptyState()
+        outer.addView(emptyView, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
+        outer.addView(rv, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
+
+        dialog.setContentView(outer)
+        expandSheetCleanly(dialog, allowSheetSwipeDown = false)
+        dialog.show()
+    }
+
     private fun buildDragHandle(context: Context): FrameLayout {
         return FrameLayout(context).apply {
             setPadding(0, dp(2, context), 0, dp(6, context))
@@ -750,6 +1186,38 @@ object BrowserSheets {
                         path.close()
                         canvas.drawPath(path, stroke)
                     }
+                    SheetIconKind.PIN_TOP -> {
+                        canvas.drawLine(cx - dpF(5.2f), cy - dpF(6.2f), cx + dpF(5.2f), cy - dpF(6.2f), stroke)
+                        canvas.drawLine(cx, cy + dpF(6.4f), cx, cy - dpF(3.2f), stroke)
+                        path.reset()
+                        path.moveTo(cx - dpF(4.0f), cy + dpF(0.8f))
+                        path.lineTo(cx, cy - dpF(3.4f))
+                        path.lineTo(cx + dpF(4.0f), cy + dpF(0.8f))
+                        canvas.drawPath(path, stroke)
+                    }
+                    SheetIconKind.EDIT_PEN -> {
+                        path.reset()
+                        path.moveTo(cx - dpF(5.6f), cy + dpF(5.6f))
+                        path.lineTo(cx - dpF(4.6f), cy + dpF(1.8f))
+                        path.lineTo(cx + dpF(2.8f), cy - dpF(5.6f))
+                        path.lineTo(cx + dpF(5.6f), cy - dpF(2.8f))
+                        path.lineTo(cx - dpF(1.8f), cy + dpF(4.6f))
+                        path.close()
+                        canvas.drawPath(path, stroke)
+                    }
+                    SheetIconKind.DELETE_TRASH -> {
+                        canvas.drawLine(cx - dpF(6.0f), cy - dpF(4.4f), cx + dpF(6.0f), cy - dpF(4.4f), stroke)
+                        canvas.drawLine(cx - dpF(2.2f), cy - dpF(6.4f), cx + dpF(2.2f), cy - dpF(6.4f), stroke)
+                        rect.set(cx - dpF(4.6f), cy - dpF(4.4f), cx + dpF(4.6f), cy + dpF(6.2f))
+                        canvas.drawRoundRect(rect, dpF(1.4f), dpF(1.4f), stroke)
+                        canvas.drawLine(cx - dpF(1.5f), cy - dpF(1.6f), cx - dpF(1.5f), cy + dpF(3.6f), stroke)
+                        canvas.drawLine(cx + dpF(1.5f), cy - dpF(1.6f), cx + dpF(1.5f), cy + dpF(3.6f), stroke)
+                    }
+                    SheetIconKind.DRAG_HANDLE -> {
+                        for (dy in floatArrayOf(-4.2f, 0f, 4.2f)) {
+                            canvas.drawLine(cx - dpF(5.8f), cy + dpF(dy), cx + dpF(5.8f), cy + dpF(dy), stroke)
+                        }
+                    }
                 }
             }
 
@@ -780,13 +1248,16 @@ object BrowserSheets {
         }
     }
 
-    private fun expandSheetCleanly(dialog: BottomSheetDialog) {
+    private fun expandSheetCleanly(dialog: BottomSheetDialog, allowSheetSwipeDown: Boolean = true) {
         dialog.setOnShowListener {
             dialog.window?.navigationBarColor = Color.WHITE
             val bottomSheet = dialog.findViewById<View>(com.google.android.material.R.id.design_bottom_sheet)
             if (bottomSheet != null) {
                 bottomSheet.setBackgroundColor(Color.TRANSPARENT)
-                BottomSheetBehavior.from(bottomSheet).state = BottomSheetBehavior.STATE_EXPANDED
+                val behavior = BottomSheetBehavior.from(bottomSheet)
+                behavior.state = BottomSheetBehavior.STATE_EXPANDED
+                behavior.skipCollapsed = true
+                behavior.isDraggable = allowSheetSwipeDown
             }
         }
     }
