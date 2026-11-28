@@ -34,6 +34,7 @@ import androidx.appcompat.app.AppCompatActivity
 import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
 import androidx.core.view.ViewCompat
+import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.lifecycle.lifecycleScope
 import com.jinbit.fastvideo.download.DownloadRepository
@@ -162,12 +163,21 @@ class MainActivity : AppCompatActivity() {
             setPadding(0, dp(8), 0, dp(14))
         }
 
-        ViewCompat.setOnApplyWindowInsetsListener(root) { _, insets ->
+        ViewCompat.setOnApplyWindowInsetsListener(root) { v, insets ->
             val imeVisible = insets.isVisible(WindowInsetsCompat.Type.ime())
-            val navBottom = insets.getInsetsIgnoringVisibility(WindowInsetsCompat.Type.navigationBars()).bottom
+            val topSys = insets.getInsetsIgnoringVisibility(
+                WindowInsetsCompat.Type.statusBars() or WindowInsetsCompat.Type.displayCutout()
+            )
+            val navBars = insets.getInsetsIgnoringVisibility(WindowInsetsCompat.Type.navigationBars())
+            val loc = IntArray(2)
+            v.getLocationInWindow(loc)
+            // Android 15/16+ enforces mandatory edge-to-edge (loc[1] == 0); pad top & side system bars cleanly!
+            val topPad = if (Build.VERSION.SDK_INT >= 35 || loc[1] == 0) topSys.top else 0
+            v.setPadding(navBars.left, topPad, navBars.right, 0)
+
             // Hide bottomNav while soft keyboard is open so it never gets crushed into [0,0][0,0]
             bottomNav.visibility = if (imeVisible) View.GONE else View.VISIBLE
-            bottomNav.setPadding(0, dp(8), 0, maxOf(navBottom + dp(4), dp(14)))
+            bottomNav.setPadding(0, dp(8), 0, maxOf(navBars.bottom + dp(4), dp(14)))
             insets
         }
 
@@ -222,6 +232,10 @@ class MainActivity : AppCompatActivity() {
 
         root.addView(bottomNav, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
         setContentView(root)
+        WindowCompat.getInsetsController(window, root).apply {
+            isAppearanceLightStatusBars = true
+            isAppearanceLightNavigationBars = true
+        }
     }
 
     private fun switchTab(index: Int) {
