@@ -2,11 +2,25 @@ package com.jinbit.fastvideo.download
 
 import android.content.Context
 import android.media.MediaCodec
+import android.media.MediaCodecInfo
 import android.media.MediaExtractor
 import android.media.MediaFormat
 import android.media.MediaMuxer
 import android.media.MediaScannerConnection
 import android.os.SystemClock
+import androidx.annotation.OptIn
+import androidx.media3.common.C
+import androidx.media3.common.DataReader
+import androidx.media3.common.Format
+import androidx.media3.common.util.ParsableByteArray
+import androidx.media3.common.util.UnstableApi
+import androidx.media3.extractor.DefaultExtractorInput
+import androidx.media3.extractor.DefaultExtractorsFactory
+import androidx.media3.extractor.Extractor
+import androidx.media3.extractor.ExtractorOutput
+import androidx.media3.extractor.PositionHolder
+import androidx.media3.extractor.SeekMap
+import androidx.media3.extractor.TrackOutput
 import com.jinbit.fastvideo.model.DownloadTask
 import com.jinbit.fastvideo.net.HttpClients
 import com.jinbit.fastvideo.net.MpegTsSanitizer
@@ -25,9 +39,11 @@ import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import okhttp3.Request
 import java.io.BufferedOutputStream
+import java.io.EOFException
 import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
+import java.io.RandomAccessFile
 import java.nio.ByteBuffer
 import java.util.TreeSet
 import java.util.concurrent.ConcurrentHashMap
@@ -47,6 +63,7 @@ import javax.crypto.spec.SecretKeySpec
  *   (never overwrites global thread preference for subsequent tasks).
  * - Automatic 1x-disk progressive cleanup during muxing when free storage is tight.
  */
+@OptIn(UnstableApi::class)
 object HlsMuxDownloader {
 
     private val segmentHttpClient by lazy {
@@ -304,7 +321,9 @@ object HlsMuxDownloader {
         val videoRawExt = if (videoInitUrl != null) "mp4" else "ts"
         val audioRawExt = if (audioInitUrl != null) "m4a" else "aac"
         val videoRawFile = File(workDir, "video_raw.$videoRawExt")
+        val videoRawDone = File(workDir, "video_raw.done")
         val audioRawFile = if (totalAudioSegs > 0) File(workDir, "audio_raw.$audioRawExt") else null
+        val audioRawDone = File(workDir, "audio_raw.done")
 
         val completedSegs = AtomicInteger(0)
         val downloadedBytes = AtomicLong(0L)
@@ -536,11 +555,28 @@ object HlsMuxDownloader {
         var completedCleanly = false
         try {
             emitProgress(0L, isMuxing = false)
-            fetchTrackToContinuousContainer("vseg", videoInitUrl, videoSegments, videoRawFile)
-            if (audioRawFile != null && totalAudioSegs > 0) {
-                activeHint.set("正在同步独立音频流...")
+            if (videoRawDone.exists() && videoRawFile.exists() && videoRawFile.length() > 0L) {
+                completedSegs.addAndGet(totalVideoSegs)
+                downloadedBytes.addAndGet(videoRawFile.length())
                 emitProgress(0L, isMuxing = false)
-                fetchTrackToContinuousContainer("aseg", audioInitUrl, audioSegments, audioRawFile)
+            } else {
+                videoRawDone.delete()
+                fetchTrackToContinuousContainer("vseg", videoInitUrl, videoSegments, videoRawFile)
+                videoRawDone.writeText("1")
+            }
+
+            if (audioRawFile != null && totalAudioSegs > 0) {
+                if (audioRawDone.exists() && audioRawFile.exists() && audioRawFile.length() > 0L) {
+                    completedSegs.addAndGet(totalAudioSegs)
+                    downloadedBytes.addAndGet(audioRawFile.length())
+                    emitProgress(0L, isMuxing = false)
+                } else {
+                    audioRawDone.delete()
+                    activeHint.set("正在同步独立音频流...")
+                    emitProgress(0L, isMuxing = false)
+                    fetchTrackToContinuousContainer("aseg", audioInitUrl, audioSegments, audioRawFile)
+                    audioRawDone.writeText("1")
+                }
             }
 
             activeHint.set("正在无损混流封装音视频 MP4...")
@@ -566,11 +602,9 @@ object HlsMuxDownloader {
             finalTarget
         } catch (ce: CancellationException) {
             partMp4.delete()
-            if (streamDirectMux) workDir.deleteRecursively()
             throw ce
         } catch (t: Throwable) {
             partMp4.delete()
-            if (streamDirectMux) workDir.deleteRecursively()
             throw t
         } finally {
             if (completedCleanly) {
@@ -579,190 +613,409 @@ object HlsMuxDownloader {
         }
     }
 
-    private fun peekMinInitialPtsUs(file: File, mimePrefix: String, maxSamples: Int = 24): Long {
-        val extractor = MediaExtractor()
-        return try {
-            FileInputStream(file).use { fis ->
-                extractor.setDataSource(fis.fd)
-                var trackIdx = -1
-                for (i in 0 until extractor.trackCount) {
-                    val mime = extractor.getTrackFormat(i).getString(MediaFormat.KEY_MIME).orEmpty()
-                    if (mime.startsWith(mimePrefix)) {
-                        trackIdx = i
-                        break
-                    }
-                }
-                if (trackIdx < 0) return 0L
-                extractor.selectTrack(trackIdx)
-                var minPts = Long.MAX_VALUE
-                var count = 0
-                while (count < maxSamples) {
-                    val t = extractor.sampleTime
-                    if (t < 0L) break
-                    if (t < minPts) minPts = t
-                    if (!extractor.advance()) break
-                    count++
-                }
-                if (minPts == Long.MAX_VALUE) 0L else minPts.coerceAtLeast(0L)
+    private data class ProbedMedia3Track(
+        val trackId: Int,
+        val format: Format,
+        val minPtsUs: Long
+    )
+
+    private object NoOpTrackOutput : TrackOutput {
+        private val scratch = ByteArray(16 * 1024)
+        override fun format(format: Format) {}
+        override fun sampleData(
+            input: DataReader,
+            length: Int,
+            allowEndOfInput: Boolean,
+            sampleDataPart: Int
+        ): Int {
+            val toRead = minOf(length, scratch.size)
+            val r = input.read(scratch, 0, toRead)
+            if (r == C.RESULT_END_OF_INPUT) {
+                if (allowEndOfInput) return C.RESULT_END_OF_INPUT
+                throw EOFException()
             }
-        } catch (_: Throwable) {
-            0L
-        } finally {
-            try { extractor.release() } catch (_: Exception) {}
+            return r
+        }
+        override fun sampleData(data: ParsableByteArray, length: Int, sampleDataPart: Int) {
+            data.skipBytes(length)
+        }
+        override fun sampleMetadata(
+            timeUs: Long,
+            flags: Int,
+            size: Int,
+            offset: Int,
+            cryptoData: TrackOutput.CryptoData?
+        ) {}
+    }
+
+    private class MuxingTrackOutput(
+        private val muxer: MediaMuxer,
+        private val muxTrackIndex: Int,
+        private val minPtsUs: Long,
+        private val forceMonotonicPts: Boolean
+    ) : TrackOutput {
+        private var pending = ByteArray(512 * 1024)
+        private var pendingLen = 0
+        private var directBuf = ByteBuffer.allocateDirect(512 * 1024)
+        private val bufferInfo = MediaCodec.BufferInfo()
+        private var lastPtsUs = -1L
+        var writtenSamples = 0
+            private set
+
+        private fun ensureCapacity(extra: Int) {
+            val needed = pendingLen + extra
+            if (needed <= pending.size) return
+            var newCap = pending.size * 2
+            while (newCap < needed) newCap *= 2
+            pending = pending.copyOf(newCap)
+        }
+
+        override fun format(format: Format) {}
+
+        override fun sampleData(
+            input: DataReader,
+            length: Int,
+            allowEndOfInput: Boolean,
+            sampleDataPart: Int
+        ): Int {
+            ensureCapacity(length)
+            val r = input.read(pending, pendingLen, length)
+            if (r == C.RESULT_END_OF_INPUT) {
+                if (allowEndOfInput) return C.RESULT_END_OF_INPUT
+                throw EOFException()
+            }
+            pendingLen += r
+            return r
+        }
+
+        override fun sampleData(data: ParsableByteArray, length: Int, sampleDataPart: Int) {
+            ensureCapacity(length)
+            data.readBytes(pending, pendingLen, length)
+            pendingLen += length
+        }
+
+        override fun sampleMetadata(
+            timeUs: Long,
+            flags: Int,
+            size: Int,
+            offset: Int,
+            cryptoData: TrackOutput.CryptoData?
+        ) {
+            if (size <= 0) {
+                pendingLen = offset.coerceIn(0, pendingLen)
+                return
+            }
+            val sampleStart = (pendingLen - size - offset).coerceAtLeast(0)
+            val safeSize = size.coerceAtMost(pendingLen - sampleStart)
+            if (safeSize > 0) {
+                if (directBuf.capacity() < safeSize) {
+                    directBuf = ByteBuffer.allocateDirect(maxOf(safeSize, directBuf.capacity() * 2))
+                }
+                directBuf.clear()
+                directBuf.put(pending, sampleStart, safeSize)
+                directBuf.flip()
+
+                var ptsUs = if (timeUs != C.TIME_UNSET && timeUs >= 0L) {
+                    (timeUs - minPtsUs).coerceAtLeast(0L)
+                } else {
+                    (lastPtsUs + 33_333L).coerceAtLeast(0L)
+                }
+                if (forceMonotonicPts && ptsUs <= lastPtsUs) {
+                    ptsUs = lastPtsUs + 1000L
+                }
+                if (ptsUs > lastPtsUs) {
+                    lastPtsUs = ptsUs
+                }
+                val muxFlags = if ((flags and C.BUFFER_FLAG_KEY_FRAME) != 0) {
+                    MediaCodec.BUFFER_FLAG_KEY_FRAME
+                } else {
+                    0
+                }
+                bufferInfo.set(0, safeSize, ptsUs, muxFlags)
+                muxer.writeSampleData(muxTrackIndex, directBuf, bufferInfo)
+                writtenSamples++
+            }
+
+            if (offset > 0 && pendingLen >= offset) {
+                System.arraycopy(pending, pendingLen - offset, pending, 0, offset)
+                pendingLen = offset
+            } else {
+                pendingLen = 0
+            }
         }
     }
 
+    private fun openSniffedMedia3Extractor(raf: RandomAccessFile): Pair<Extractor, DefaultExtractorInput> {
+        val fileLen = raf.length()
+        raf.seek(0L)
+        val reader = DataReader { buf, off, len ->
+            val r = raf.read(buf, off, len)
+            if (r == -1) C.RESULT_END_OF_INPUT else r
+        }
+        val input = DefaultExtractorInput(reader, 0L, fileLen)
+        val candidates = DefaultExtractorsFactory()
+            .setConstantBitrateSeekingEnabled(true)
+            .createExtractors()
+        for (ext in candidates) {
+            input.resetPeekPosition()
+            val ok = try {
+                ext.sniff(input)
+            } catch (_: Throwable) {
+                false
+            }
+            if (ok) {
+                input.resetPeekPosition()
+                return ext to input
+            } else {
+                try { ext.release() } catch (_: Throwable) {}
+            }
+        }
+        throw IllegalStateException("未识别的流媒体容器格式 (${raf.length()} bytes)")
+    }
+
+    private fun probeMedia3Track(file: File, mimePrefix: String, maxSamples: Int = 24): ProbedMedia3Track? {
+        if (!file.exists() || file.length() <= 0L) return null
+        var extractor: Extractor? = null
+        return try {
+            RandomAccessFile(file, "r").use { raf ->
+                val fileLen = raf.length()
+                val reader = DataReader { buf, off, len ->
+                    val r = raf.read(buf, off, len)
+                    if (r == -1) C.RESULT_END_OF_INPUT else r
+                }
+                val (ext, initialInput) = openSniffedMedia3Extractor(raf)
+                extractor = ext
+
+                val formats = LinkedHashMap<Int, Format>()
+                val sampleTimesByTrack = HashMap<Int, MutableList<Long>>()
+                var matchedTrackId = -1
+
+                ext.init(object : ExtractorOutput {
+                    override fun track(id: Int, type: Int): TrackOutput {
+                        return object : TrackOutput {
+                            private val scratch = ByteArray(16 * 1024)
+                            override fun format(format: Format) {
+                                formats[id] = format
+                                if (matchedTrackId < 0 && format.sampleMimeType?.startsWith(mimePrefix) == true) {
+                                    matchedTrackId = id
+                                }
+                            }
+                            override fun sampleData(
+                                input: DataReader,
+                                length: Int,
+                                allowEndOfInput: Boolean,
+                                sampleDataPart: Int
+                            ): Int {
+                                val r = input.read(scratch, 0, minOf(length, scratch.size))
+                                if (r == C.RESULT_END_OF_INPUT) {
+                                    if (allowEndOfInput) return C.RESULT_END_OF_INPUT
+                                    throw EOFException()
+                                }
+                                return r
+                            }
+                            override fun sampleData(data: ParsableByteArray, length: Int, sampleDataPart: Int) {
+                                data.skipBytes(length)
+                            }
+                            override fun sampleMetadata(
+                                timeUs: Long,
+                                flags: Int,
+                                size: Int,
+                                offset: Int,
+                                cryptoData: TrackOutput.CryptoData?
+                            ) {
+                                if (timeUs != C.TIME_UNSET && timeUs >= 0L) {
+                                    sampleTimesByTrack.getOrPut(id) { ArrayList() }.add(timeUs)
+                                }
+                            }
+                        }
+                    }
+                    override fun endTracks() {}
+                    override fun seekMap(seekMap: SeekMap) {}
+                })
+
+                var curInput = initialInput
+                val posHolder = PositionHolder()
+                var steps = 0
+                while (steps < 600) {
+                    val res = ext.read(curInput, posHolder)
+                    if (res == Extractor.RESULT_SEEK) {
+                        raf.seek(posHolder.position)
+                        curInput = DefaultExtractorInput(reader, posHolder.position, fileLen)
+                    } else if (res == Extractor.RESULT_END_OF_INPUT) {
+                        break
+                    }
+                    if (matchedTrackId >= 0) {
+                        val collected = sampleTimesByTrack[matchedTrackId]?.size ?: 0
+                        if (collected >= maxSamples) break
+                    }
+                    steps++
+                }
+
+                val chosenId = if (matchedTrackId >= 0) {
+                    matchedTrackId
+                } else {
+                    formats.entries.firstOrNull { it.value.sampleMimeType?.startsWith(mimePrefix) == true }?.key ?: return null
+                }
+                val fmt = formats[chosenId] ?: return null
+                val minPts = sampleTimesByTrack[chosenId]?.minOrNull()?.coerceAtLeast(0L) ?: 0L
+                ProbedMedia3Track(chosenId, fmt, minPts)
+            }
+        } catch (_: Throwable) {
+            null
+        } finally {
+            try { extractor?.release() } catch (_: Throwable) {}
+        }
+    }
+
+    private fun buildMuxerMediaFormat(format: Format, isVideo: Boolean): MediaFormat {
+        val mime = format.sampleMimeType ?: throw IllegalStateException("缺失轨道编码格式")
+        return if (isVideo) {
+            val w = if (format.width > 0) format.width else 1280
+            val h = if (format.height > 0) format.height else 720
+            MediaFormat.createVideoFormat(mime, w, h).apply {
+                val fps = if (format.frameRate > 0f) format.frameRate.toInt().coerceIn(1, 240) else 30
+                setInteger(MediaFormat.KEY_FRAME_RATE, fps)
+                if (format.bitrate > 0) setInteger(MediaFormat.KEY_BIT_RATE, format.bitrate)
+                if (format.rotationDegrees > 0) setInteger(MediaFormat.KEY_ROTATION, format.rotationDegrees)
+                format.initializationData.forEachIndexed { idx, raw ->
+                    if (raw.isNotEmpty()) {
+                        val hasStartCode = raw.size >= 4 && raw[0] == 0.toByte() && raw[1] == 0.toByte() &&
+                            (raw[2] == 1.toByte() || (raw[2] == 0.toByte() && raw[3] == 1.toByte()))
+                        val csd = if (!hasStartCode && (mime == MediaFormat.MIMETYPE_VIDEO_AVC || mime == MediaFormat.MIMETYPE_VIDEO_HEVC)) {
+                            prependStartCode(raw)
+                        } else {
+                            raw
+                        }
+                        setByteBuffer("csd-$idx", ByteBuffer.wrap(csd))
+                    }
+                }
+            }
+        } else {
+            val sr = if (format.sampleRate > 0) format.sampleRate else 44100
+            val ch = if (format.channelCount > 0) format.channelCount else 2
+            MediaFormat.createAudioFormat(mime, sr, ch).apply {
+                if (format.bitrate > 0) setInteger(MediaFormat.KEY_BIT_RATE, format.bitrate)
+                if (mime == MediaFormat.MIMETYPE_AUDIO_AAC) {
+                    setInteger(MediaFormat.KEY_AAC_PROFILE, MediaCodecInfo.CodecProfileLevel.AACObjectLC)
+                }
+                format.initializationData.forEachIndexed { idx, raw ->
+                    if (raw.isNotEmpty()) {
+                        setByteBuffer("csd-$idx", ByteBuffer.wrap(raw))
+                    }
+                }
+            }
+        }
+    }
+
+    private fun copyMedia3TrackToMuxer(
+        sourceFile: File,
+        targetTrackId: Int,
+        muxer: MediaMuxer,
+        muxTrackIndex: Int,
+        minPtsUs: Long,
+        forceMonotonicPts: Boolean
+    ): Int {
+        var extractor: Extractor? = null
+        return try {
+            RandomAccessFile(sourceFile, "r").use { raf ->
+                val fileLen = raf.length()
+                val reader = DataReader { buf, off, len ->
+                    val r = raf.read(buf, off, len)
+                    if (r == -1) C.RESULT_END_OF_INPUT else r
+                }
+                val (ext, initialInput) = openSniffedMedia3Extractor(raf)
+                extractor = ext
+                val muxOut = MuxingTrackOutput(muxer, muxTrackIndex, minPtsUs, forceMonotonicPts)
+
+                ext.init(object : ExtractorOutput {
+                    override fun track(id: Int, type: Int): TrackOutput {
+                        return if (id == targetTrackId) muxOut else NoOpTrackOutput
+                    }
+                    override fun endTracks() {}
+                    override fun seekMap(seekMap: SeekMap) {}
+                })
+
+                var curInput = initialInput
+                val posHolder = PositionHolder()
+                while (true) {
+                    val res = ext.read(curInput, posHolder)
+                    if (res == Extractor.RESULT_SEEK) {
+                        raf.seek(posHolder.position)
+                        curInput = DefaultExtractorInput(reader, posHolder.position, fileLen)
+                    } else if (res == Extractor.RESULT_END_OF_INPUT) {
+                        break
+                    }
+                }
+                muxOut.writtenSamples
+            }
+        } finally {
+            try { extractor?.release() } catch (_: Throwable) {}
+        }
+    }
+
+    /**
+     * In-process Media3 Extractor -> MediaMuxer lossless remuxer.
+     * Completely bypasses Android OS `MediaExtractor` (`libmp4extractor.so`), avoiding native
+     * `MPEG4Source::fragmentedRead` SIGABRT crashes on Twitter/X GPAC CMAF (`iso6`/`cmf2`) streams!
+     */
     private fun remuxTracksToStandardMp4(
         videoFile: File,
         videoIsFmp4: Boolean,
         audioFile: File?,
         outputMp4: File
     ) {
-        val vExtractor = MediaExtractor()
-        var aExtractor: MediaExtractor? = null
-        var vFis: FileInputStream? = null
-        var aFis: FileInputStream? = null
+        val videoProbed = probeMedia3Track(videoFile, "video/")
+            ?: throw IllegalStateException("视频轨道解析失败 (${videoFile.length()}B)")
+
+        val externalAudioProbed = if (audioFile != null && audioFile.exists() && audioFile.length() > 0L) {
+            probeMedia3Track(audioFile, "audio/")
+        } else null
+
+        val audioSourceFile: File?
+        val audioProbed: ProbedMedia3Track?
+        if (externalAudioProbed != null && audioFile != null) {
+            audioSourceFile = audioFile
+            audioProbed = externalAudioProbed
+        } else {
+            val embedded = probeMedia3Track(videoFile, "audio/")
+            audioSourceFile = if (embedded != null) videoFile else null
+            audioProbed = embedded
+        }
+
         var muxer: MediaMuxer? = null
         var muxerStarted = false
-
         try {
-            val minVideoPtsUs = peekMinInitialPtsUs(videoFile, "video/")
-            val minAudioPtsUs = if (audioFile != null && audioFile.exists() && audioFile.length() > 0L) {
-                peekMinInitialPtsUs(audioFile, "audio/")
-            } else {
-                peekMinInitialPtsUs(videoFile, "audio/")
-            }
-
-            vFis = FileInputStream(videoFile)
-            vExtractor.setDataSource(vFis.fd)
-
-            var vTrackIdx = -1
-            var embeddedATrackIdx = -1
-            var vFormat: MediaFormat? = null
-            var embeddedAFormat: MediaFormat? = null
-
-            for (i in 0 until vExtractor.trackCount) {
-                val fmt = vExtractor.getTrackFormat(i)
-                val mime = fmt.getString(MediaFormat.KEY_MIME).orEmpty()
-                if (mime.startsWith("video/") && vTrackIdx < 0) {
-                    vTrackIdx = i
-                    vFormat = fmt
-                } else if (mime.startsWith("audio/") && embeddedATrackIdx < 0) {
-                    embeddedATrackIdx = i
-                    embeddedAFormat = fmt
-                }
-            }
-            if (vTrackIdx < 0 || vFormat == null) {
-                throw IllegalStateException("视频流封装失败：未识别到有效视频轨道")
-            }
-
-            val buf = ByteBuffer.allocateDirect(4 * 1024 * 1024)
-            if (!videoIsFmp4) {
-                populateMissingVideoCsd(vExtractor, vTrackIdx, vFormat, buf)
-            }
-            vFormat.removeKey("track-id")
-
-            var extATrackIdx = -1
-            var extAFormat: MediaFormat? = null
-            if (audioFile != null && audioFile.exists() && audioFile.length() > 0L) {
-                runCatching {
-                    val ae = MediaExtractor()
-                    val afis = FileInputStream(audioFile)
-                    ae.setDataSource(afis.fd)
-                    for (i in 0 until ae.trackCount) {
-                        val fmt = ae.getTrackFormat(i)
-                        val mime = fmt.getString(MediaFormat.KEY_MIME).orEmpty()
-                        if (mime.startsWith("audio/")) {
-                            extATrackIdx = i
-                            extAFormat = fmt
-                            break
-                        }
-                    }
-                    if (extATrackIdx >= 0) {
-                        aExtractor = ae
-                        aFis = afis
-                    } else {
-                        ae.release()
-                        afis.close()
-                    }
-                }
-            }
-
             val m = MediaMuxer(outputMp4.absolutePath, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
             muxer = m
-            val muxV = m.addTrack(vFormat)
-
-            val activeAExtractor: MediaExtractor?
-            val activeATrackIdx: Int
-            val chosenAFormat: MediaFormat?
-            if (aExtractor != null && extATrackIdx >= 0 && extAFormat != null) {
-                activeAExtractor = aExtractor
-                activeATrackIdx = extATrackIdx
-                chosenAFormat = extAFormat
-            } else if (embeddedATrackIdx >= 0 && embeddedAFormat != null) {
-                activeAExtractor = vExtractor
-                activeATrackIdx = embeddedATrackIdx
-                chosenAFormat = embeddedAFormat
-            } else {
-                activeAExtractor = null
-                activeATrackIdx = -1
-                chosenAFormat = null
-            }
-
-            val muxA = if (chosenAFormat != null) {
-                chosenAFormat.removeKey("track-id")
-                runCatching { m.addTrack(chosenAFormat) }.getOrDefault(-1)
+            val muxV = m.addTrack(buildMuxerMediaFormat(videoProbed.format, isVideo = true))
+            val muxA = if (audioProbed != null) {
+                runCatching { m.addTrack(buildMuxerMediaFormat(audioProbed.format, isVideo = false)) }.getOrDefault(-1)
             } else -1
 
             m.start()
             muxerStarted = true
 
-            val info = MediaCodec.BufferInfo()
-
-            // 1. Copy Video Samples (preserving exact B-frame CTS order on fMP4!)
-            vExtractor.selectTrack(vTrackIdx)
-            var lastVPts = -1L
-            while (true) {
-                buf.clear()
-                val sz = vExtractor.readSampleData(buf, 0)
-                if (sz < 0) break
-                val rawUs = vExtractor.sampleTime
-                var ptsUs = if (rawUs >= 0L) {
-                    (rawUs - minVideoPtsUs).coerceAtLeast(0L)
-                } else {
-                    (lastVPts + 33_333L).coerceAtLeast(0L)
-                }
-                if (!videoIsFmp4 && ptsUs <= lastVPts) {
-                    ptsUs = lastVPts + 1000L
-                }
-                if (ptsUs > lastVPts) {
-                    lastVPts = ptsUs
-                }
-                info.set(0, sz, ptsUs, mapExtractorFlags(vExtractor.sampleFlags))
-                m.writeSampleData(muxV, buf, info)
-                if (!vExtractor.advance()) break
+            val vWritten = copyMedia3TrackToMuxer(
+                sourceFile = videoFile,
+                targetTrackId = videoProbed.trackId,
+                muxer = m,
+                muxTrackIndex = muxV,
+                minPtsUs = videoProbed.minPtsUs,
+                forceMonotonicPts = !videoIsFmp4
+            )
+            if (vWritten <= 0) {
+                throw IllegalStateException("未读取到有效视频帧")
             }
-            vExtractor.unselectTrack(vTrackIdx)
 
-            // 2. Copy Audio Samples (strictly monotonic AAC/MP3/Opus timeline)
-            if (muxA >= 0 && activeAExtractor != null && activeATrackIdx >= 0) {
-                activeAExtractor.selectTrack(activeATrackIdx)
-                var lastAPts = -1L
-                while (true) {
-                    buf.clear()
-                    val sz = activeAExtractor.readSampleData(buf, 0)
-                    if (sz < 0) break
-                    val rawUs = activeAExtractor.sampleTime.coerceAtLeast(0L)
-                    var ptsUs = (rawUs - minAudioPtsUs).coerceAtLeast(0L)
-                    if (ptsUs <= lastAPts) {
-                        ptsUs = lastAPts + 1000L
-                    }
-                    lastAPts = ptsUs
-                    info.set(0, sz, ptsUs, mapExtractorFlags(activeAExtractor.sampleFlags))
-                    m.writeSampleData(muxA, buf, info)
-                    if (!activeAExtractor.advance()) break
-                }
-                activeAExtractor.unselectTrack(activeATrackIdx)
+            if (muxA >= 0 && audioProbed != null && audioSourceFile != null) {
+                copyMedia3TrackToMuxer(
+                    sourceFile = audioSourceFile,
+                    targetTrackId = audioProbed.trackId,
+                    muxer = m,
+                    muxTrackIndex = muxA,
+                    minPtsUs = audioProbed.minPtsUs,
+                    forceMonotonicPts = true
+                )
             }
 
             m.stop()
@@ -772,10 +1025,6 @@ object HlsMuxDownloader {
         } finally {
             try { if (muxerStarted) muxer?.stop() } catch (_: Exception) {}
             try { muxer?.release() } catch (_: Exception) {}
-            try { vExtractor.release() } catch (_: Exception) {}
-            try { aExtractor?.release() } catch (_: Exception) {}
-            try { vFis?.close() } catch (_: Exception) {}
-            try { aFis?.close() } catch (_: Exception) {}
         }
     }
 

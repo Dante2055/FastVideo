@@ -185,7 +185,7 @@ class DownloadService : Service() {
                         status = TaskStatus.FAILED,
                         speedBytesPerSec = 0L,
                         statusHint = "",
-                        errorMessage = t.message ?: "下载中断"
+                        errorMessage = t.message?.takeIf { it.isNotBlank() } ?: "下载中断 (${t.javaClass.simpleName})"
                     )
                 }
             } finally {

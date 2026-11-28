@@ -24,8 +24,8 @@ android {
         applicationId = "com.jinbit.fastvideo"
         minSdk = 29
         targetSdk = 35
-        versionCode = 18
-        versionName = "1.3.3"
+        versionCode = 19
+        versionName = "1.3.4"
     }
 
     signingConfigs {
