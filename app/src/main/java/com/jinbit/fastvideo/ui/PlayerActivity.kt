@@ -1476,13 +1476,17 @@ class PlayerActivity : AppCompatActivity() {
                         if (f.name.endsWith(".part", true) || f.name.endsWith(".temp", true)) continue
                         val canon = try { f.canonicalPath } catch (_: Exception) { f.absolutePath }
                         if (seenPaths.add(canon)) {
+                            val cachedMeta = DownloadRepository.getCachedVideoMeta(f.absolutePath, f.length())
+                            val initRes = cachedMeta?.resolution?.ifBlank { null }
+                                ?: StoragePaths.guessResolutionFromName(f.nameWithoutExtension)
                             out.add(
                                 LocalVideoItem(
                                     file = f,
                                     name = f.nameWithoutExtension,
                                     sizeBytes = f.length(),
                                     lastModified = f.lastModified(),
-                                    durationMs = sharedDurationCache[f.absolutePath] ?: -1L
+                                    durationMs = cachedMeta?.durationMs ?: sharedDurationCache[f.absolutePath] ?: -1L,
+                                    resolution = initRes
                                 )
                             )
                         }
@@ -1716,6 +1720,13 @@ class PlayerActivity : AppCompatActivity() {
             scaleType = ImageView.ScaleType.CENTER_CROP
             setBackgroundColor(Color.parseColor("#1D2228"))
         }
+        private val tvResBadge = TextView(this@PlayerActivity).apply {
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 8.8f)
+            typeface = Typeface.DEFAULT_BOLD
+            includeFontPadding = false
+            setPadding(dp(4), dp(1), dp(4), dp(1))
+            visibility = View.GONE
+        }
         private val tvDurBadge = TextView(this@PlayerActivity).apply {
             setTextColor(Color.WHITE)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 9.5f)
@@ -1749,6 +1760,13 @@ class PlayerActivity : AppCompatActivity() {
                 background = roundedBg("#1D2228", 6f)
             }
             thumbWrap.addView(ivThumb, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
+            thumbWrap.addView(
+                tvResBadge,
+                FrameLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT, Gravity.TOP or Gravity.START).apply {
+                    leftMargin = dp(3)
+                    topMargin = dp(3)
+                }
+            )
             thumbWrap.addView(
                 tvDurBadge,
                 FrameLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT, Gravity.BOTTOM or Gravity.END).apply {
@@ -1802,15 +1820,18 @@ class PlayerActivity : AppCompatActivity() {
             }
             tvSubItem.setTextColor(if (isPlayingNow) Color.parseColor("#8CE8BE") else Color.parseColor("#98A1AB"))
 
+            val cachedMeta = DownloadRepository.getCachedVideoMeta(path, item.sizeBytes)
             val bmp = sharedThumbCache.get(path)
-            val durMs = sharedDurationCache[path] ?: item.durationMs
-            if (bmp != null) {
+            val durMs = cachedMeta?.durationMs ?: sharedDurationCache[path] ?: item.durationMs
+            val resLabel = cachedMeta?.resolution?.ifBlank { null } ?: item.resolution
+            if (bmp != null && cachedMeta != null) {
                 ivThumb.setImageBitmap(bmp)
             } else {
-                ivThumb.setImageDrawable(null)
+                if (bmp != null) ivThumb.setImageBitmap(bmp) else ivThumb.setImageDrawable(null)
                 loadDrawerThumbAsync(item)
             }
 
+            bindResolutionBadge(resLabel)
             bindDurationAndProgress(durMs, resumeMs)
 
             row.setOnClickListener {
@@ -1819,6 +1840,30 @@ class PlayerActivity : AppCompatActivity() {
                 }
                 closePlaylistDrawer(showControlsAfter = false)
             }
+        }
+
+        private fun bindResolutionBadge(res: String) {
+            if (res.isBlank()) {
+                tvResBadge.visibility = View.GONE
+                return
+            }
+            tvResBadge.text = res
+            val strokePx = dp(1).coerceAtLeast(1)
+            when (res) {
+                "4K", "2K" -> {
+                    tvResBadge.setTextColor(Color.parseColor("#FFD166"))
+                    tvResBadge.background = roundedStrokeBg("#CC0D1117", "#55FFD166", 4f, strokePx)
+                }
+                "1080P" -> {
+                    tvResBadge.setTextColor(Color.parseColor("#38F29B"))
+                    tvResBadge.background = roundedStrokeBg("#CC0B1411", "#5022E58A", 4f, strokePx)
+                }
+                else -> {
+                    tvResBadge.setTextColor(Color.parseColor("#E6ECF2"))
+                    tvResBadge.background = roundedStrokeBg("#C80E1318", "#36FFFFFF", 4f, strokePx)
+                }
+            }
+            tvResBadge.visibility = View.VISIBLE
         }
 
         private fun bindDurationAndProgress(durMs: Long, resumeMs: Long) {
@@ -1842,40 +1887,58 @@ class PlayerActivity : AppCompatActivity() {
         private fun loadDrawerThumbAsync(item: LocalVideoItem) {
             val path = item.file.absolutePath
             lifecycleScope.launch {
-                val (bmp, durMs) = withContext(Dispatchers.IO) {
+                val (bmp, durMs, resLabel) = withContext(Dispatchers.IO) {
                     val thumbDir = File(cacheDir, "video_thumbs").apply { mkdirs() }
                     val cacheFile = File(thumbDir, "th_${path.hashCode()}_${item.sizeBytes}.jpg")
-                    var dur = sharedDurationCache[path] ?: -1L
-                    var bitmap: Bitmap? = if (cacheFile.exists()) {
+                    val cachedMeta = DownloadRepository.getCachedVideoMeta(path, item.sizeBytes)
+                    var dur = cachedMeta?.durationMs ?: sharedDurationCache[path] ?: -1L
+                    var res = cachedMeta?.resolution.orEmpty()
+                    var bitmap: Bitmap? = sharedThumbCache.get(path) ?: if (cacheFile.exists()) {
                         BitmapFactory.decodeFile(cacheFile.absolutePath)
                     } else null
 
-                    if (bitmap == null || dur < 0L) {
+                    if (bitmap == null || cachedMeta == null) {
                         thumbDecodeSemaphore.withPermit {
                             val mmr = MediaMetadataRetriever()
                             try {
                                 mmr.setDataSource(path)
                                 dur = mmr.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)?.toLongOrNull() ?: 0L
-                                if (bitmap == null) {
+                                var vw = mmr.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_WIDTH)?.toIntOrNull() ?: 0
+                                var vh = mmr.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_HEIGHT)?.toIntOrNull() ?: 0
+                                if (bitmap == null || vw <= 0 || vh <= 0) {
                                     val frameAt = if (dur > 20_000L) 10_000_000L else 1_000_000L
                                     val raw = mmr.getFrameAtTime(frameAt, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
                                     if (raw != null) {
-                                        val targetW = 320
-                                        val targetH = ((raw.height.toFloat() / raw.width.coerceAtLeast(1)) * targetW).toInt().coerceAtLeast(180)
-                                        bitmap = Bitmap.createScaledBitmap(raw, targetW, targetH, true)
-                                        if (bitmap != raw) raw.recycle()
-                                        FileOutputStream(cacheFile).use { fos ->
-                                            bitmap?.compress(Bitmap.CompressFormat.JPEG, 78, fos)
+                                        if (vw <= 0 || vh <= 0) {
+                                            vw = raw.width
+                                            vh = raw.height
+                                        }
+                                        if (bitmap == null) {
+                                            val targetW = 320
+                                            val targetH = ((raw.height.toFloat() / raw.width.coerceAtLeast(1)) * targetW).toInt().coerceAtLeast(180)
+                                            bitmap = Bitmap.createScaledBitmap(raw, targetW, targetH, true)
+                                            if (bitmap != raw) raw.recycle()
+                                            FileOutputStream(cacheFile).use { fos ->
+                                                bitmap?.compress(Bitmap.CompressFormat.JPEG, 78, fos)
+                                            }
+                                        } else {
+                                            raw.recycle()
                                         }
                                     }
                                 }
+                                res = StoragePaths.resolutionLabelOf(vw, vh)
+                                    .ifBlank { StoragePaths.guessResolutionFromName(item.name) }
+                                DownloadRepository.putCachedVideoMeta(path, item.sizeBytes, dur.coerceAtLeast(0L), res)
                             } catch (_: Exception) {
+                                if (res.isBlank()) {
+                                    res = StoragePaths.guessResolutionFromName(item.name)
+                                }
                             } finally {
                                 try { mmr.release() } catch (_: Exception) {}
                             }
                         }
                     }
-                    bitmap to dur
+                    Triple(bitmap, dur, res)
                 }
 
                 if (bmp != null) sharedThumbCache.put(path, bmp)
@@ -1883,8 +1946,12 @@ class PlayerActivity : AppCompatActivity() {
                     sharedDurationCache[path] = durMs
                     item.durationMs = durMs
                 }
+                if (resLabel.isNotBlank()) {
+                    item.resolution = resLabel
+                }
                 if (boundPath == path) {
                     if (bmp != null) ivThumb.setImageBitmap(bmp)
+                    bindResolutionBadge(item.resolution)
                     val resumeMs = DownloadRepository.getResumePosition(path)
                     bindDurationAndProgress(durMs, resumeMs)
                 }

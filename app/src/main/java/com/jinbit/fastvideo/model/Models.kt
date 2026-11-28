@@ -107,6 +107,11 @@ data class LocalVideoItem(
     var resolution: String = ""
 )
 
+data class CachedVideoMeta(
+    val durationMs: Long,
+    val resolution: String
+)
+
 object StoragePaths {
     fun fastVideoDir(): File {
         val dir = File(
@@ -210,6 +215,39 @@ object StoragePaths {
             String.format(Locale.US, "%02d:%02d:%02d", h, m, s)
         } else {
             String.format(Locale.US, "%02d:%02d", m, s)
+        }
+    }
+
+    /**
+     * Maps decoded video pixel dimensions (landscape, portrait, or cinemascope 2.39:1)
+     * to standard resolution tier labels (`4K`, `2K`, `1080P`, `720P`, `540P`, `480P`, `360P`).
+     */
+    fun resolutionLabelOf(width: Int, height: Int): String {
+        if (width <= 0 || height <= 0) return ""
+        val longSide = maxOf(width, height)
+        val shortSide = minOf(width, height)
+        return when {
+            longSide >= 3800 || shortSide >= 2100 -> "4K"
+            longSide >= 2500 || shortSide >= 1400 -> "2K"
+            longSide >= 1900 || shortSide >= 1000 -> "1080P"
+            longSide >= 1200 || shortSide >= 700 -> "720P"
+            longSide >= 950 || shortSide >= 520 -> "540P"
+            longSide >= 800 || shortSide >= 460 -> "480P"
+            else -> "360P"
+        }
+    }
+
+    fun guessResolutionFromName(nameWithoutExt: String): String {
+        val m = Regex("(?:^|[\\[_\\-\\s])(4K|2K|2160P|1440P|1080P|720P|540P|480P|360P)(?:$|[\\]_\\-\\s])", RegexOption.IGNORE_CASE)
+            .find(nameWithoutExt)
+            ?.groupValues
+            ?.getOrNull(1)
+            ?.uppercase(Locale.US)
+            ?: return ""
+        return when (m) {
+            "2160P" -> "4K"
+            "1440P" -> "2K"
+            else -> m
         }
     }
 }

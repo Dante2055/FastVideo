@@ -34,6 +34,8 @@ import com.jinbit.fastvideo.model.StoragePaths
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.io.FileOutputStream
@@ -63,6 +65,7 @@ class VideosViewController(
         override fun sizeOf(key: String, value: Bitmap): Int = value.byteCount / 1024
     }
     private val durationCache = HashMap<String, Long>()
+    private val metaDecodeSemaphore = Semaphore(3)
 
     init {
         val header = LinearLayout(context).apply {
@@ -173,13 +176,17 @@ class VideosViewController(
                         if (ext !in exts) continue
                         if (f.name.endsWith(".part", true) || f.name.endsWith(".temp", true)) continue
                         if (seenPaths.add(f.canonicalPath)) {
+                            val cachedMeta = DownloadRepository.getCachedVideoMeta(f.absolutePath, f.length())
+                            val initRes = cachedMeta?.resolution?.ifBlank { null }
+                                ?: StoragePaths.guessResolutionFromName(f.nameWithoutExtension)
                             out.add(
                                 LocalVideoItem(
                                     file = f,
                                     name = f.nameWithoutExtension,
                                     sizeBytes = f.length(),
                                     lastModified = f.lastModified(),
-                                    durationMs = durationCache[f.absolutePath] ?: -1L
+                                    durationMs = cachedMeta?.durationMs ?: durationCache[f.absolutePath] ?: -1L,
+                                    resolution = initRes
                                 )
                             )
                         }
@@ -252,6 +259,13 @@ class VideosViewController(
             scaleType = ImageView.ScaleType.CENTER_CROP
             setBackgroundColor(Color.parseColor("#1E2228"))
         }
+        private val tvResBadge = TextView(context).apply {
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 9.6f)
+            typeface = Typeface.DEFAULT_BOLD
+            includeFontPadding = false
+            setPadding(dp(5), dp(2), dp(5), dp(2))
+            visibility = View.GONE
+        }
         private val tvDurBadge = TextView(context).apply {
             setTextColor(Color.WHITE)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f)
@@ -292,6 +306,13 @@ class VideosViewController(
             }
             thumbWrap.addView(ivThumb, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
             thumbWrap.addView(
+                tvResBadge,
+                FrameLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT, Gravity.TOP or Gravity.START).apply {
+                    leftMargin = dp(4)
+                    topMargin = dp(4)
+                }
+            )
+            thumbWrap.addView(
                 tvDurBadge,
                 FrameLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT, Gravity.BOTTOM or Gravity.END).apply {
                     rightMargin = dp(4)
@@ -320,15 +341,18 @@ class VideosViewController(
             } else ""
             tvMeta.text = "${StoragePaths.formatBytes(item.sizeBytes)} · ${item.file.extension.uppercase()}$resumeText"
 
+            val cachedMeta = DownloadRepository.getCachedVideoMeta(boundPath, item.sizeBytes)
             val cachedBmp = memCache.get(boundPath)
-            val cachedDur = durationCache[boundPath] ?: item.durationMs
-            if (cachedBmp != null) {
+            val cachedDur = cachedMeta?.durationMs ?: durationCache[boundPath] ?: item.durationMs
+            val resLabel = cachedMeta?.resolution?.ifBlank { null } ?: item.resolution
+            if (cachedBmp != null && cachedMeta != null) {
                 ivThumb.setImageBitmap(cachedBmp)
             } else {
-                ivThumb.setImageDrawable(null)
+                if (cachedBmp != null) ivThumb.setImageBitmap(cachedBmp) else ivThumb.setImageDrawable(null)
                 loadThumbAsync(item)
             }
 
+            bindResolutionBadge(resLabel)
             if (cachedDur > 0L) {
                 tvDurBadge.text = StoragePaths.formatDurationSec(cachedDur / 1000L)
                 tvDurBadge.visibility = View.VISIBLE
@@ -344,41 +368,83 @@ class VideosViewController(
             }
         }
 
+        private fun bindResolutionBadge(res: String) {
+            if (res.isBlank()) {
+                tvResBadge.visibility = View.GONE
+                return
+            }
+            tvResBadge.text = res
+            val strokePx = dp(1).coerceAtLeast(1)
+            val radiusPx = dp(4).toFloat()
+            val (textHex, fillHex, strokeHex) = when (res) {
+                "4K", "2K" -> Triple("#FFD166", "#CC0D1117", "#55FFD166")
+                "1080P" -> Triple("#38F29B", "#CC0B1411", "#5022E58A")
+                else -> Triple("#E6ECF2", "#C80E1318", "#36FFFFFF")
+            }
+            tvResBadge.setTextColor(Color.parseColor(textHex))
+            tvResBadge.background = GradientDrawable().apply {
+                setColor(Color.parseColor(fillHex))
+                cornerRadius = radiusPx
+                setStroke(strokePx, Color.parseColor(strokeHex))
+            }
+            tvResBadge.visibility = View.VISIBLE
+        }
+
         private fun loadThumbAsync(item: LocalVideoItem) {
             val path = item.file.absolutePath
             scope.launch {
-                val (bmp, durMs) = withContext(Dispatchers.IO) {
+                val (bmp, durMs, resLabel) = withContext(Dispatchers.IO) {
                     val thumbDir = File(context.cacheDir, "video_thumbs").apply { mkdirs() }
                     val cacheFile = File(thumbDir, "th_${path.hashCode()}_${item.sizeBytes}.jpg")
-                    var dur = durationCache[path] ?: -1L
-                    var bitmap: Bitmap? = if (cacheFile.exists()) {
+                    val cachedMeta = DownloadRepository.getCachedVideoMeta(path, item.sizeBytes)
+                    var dur = cachedMeta?.durationMs ?: durationCache[path] ?: -1L
+                    var res = cachedMeta?.resolution.orEmpty()
+                    var bitmap: Bitmap? = memCache.get(path) ?: if (cacheFile.exists()) {
                         BitmapFactory.decodeFile(cacheFile.absolutePath)
                     } else null
 
-                    if (bitmap == null || dur < 0L) {
-                        val mmr = MediaMetadataRetriever()
-                        try {
-                            mmr.setDataSource(path)
-                            dur = mmr.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)?.toLongOrNull() ?: 0L
-                            if (bitmap == null) {
-                                val frameAt = if (dur > 20_000L) 10_000_000L else 1_000_000L
-                                val raw = mmr.getFrameAtTime(frameAt, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
-                                if (raw != null) {
-                                    val targetW = 320
-                                    val targetH = ((raw.height.toFloat() / raw.width.coerceAtLeast(1)) * targetW).toInt().coerceAtLeast(180)
-                                    bitmap = Bitmap.createScaledBitmap(raw, targetW, targetH, true)
-                                    if (bitmap != raw) raw.recycle()
-                                    FileOutputStream(cacheFile).use { fos ->
-                                        bitmap?.compress(Bitmap.CompressFormat.JPEG, 78, fos)
+                    if (bitmap == null || cachedMeta == null) {
+                        metaDecodeSemaphore.withPermit {
+                            val mmr = MediaMetadataRetriever()
+                            try {
+                                mmr.setDataSource(path)
+                                dur = mmr.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)?.toLongOrNull() ?: 0L
+                                var vw = mmr.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_WIDTH)?.toIntOrNull() ?: 0
+                                var vh = mmr.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_HEIGHT)?.toIntOrNull() ?: 0
+                                if (bitmap == null || vw <= 0 || vh <= 0) {
+                                    val frameAt = if (dur > 20_000L) 10_000_000L else 1_000_000L
+                                    val raw = mmr.getFrameAtTime(frameAt, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
+                                    if (raw != null) {
+                                        if (vw <= 0 || vh <= 0) {
+                                            vw = raw.width
+                                            vh = raw.height
+                                        }
+                                        if (bitmap == null) {
+                                            val targetW = 320
+                                            val targetH = ((raw.height.toFloat() / raw.width.coerceAtLeast(1)) * targetW).toInt().coerceAtLeast(180)
+                                            bitmap = Bitmap.createScaledBitmap(raw, targetW, targetH, true)
+                                            if (bitmap != raw) raw.recycle()
+                                            FileOutputStream(cacheFile).use { fos ->
+                                                bitmap?.compress(Bitmap.CompressFormat.JPEG, 78, fos)
+                                            }
+                                        } else {
+                                            raw.recycle()
+                                        }
                                     }
                                 }
+                                res = StoragePaths.resolutionLabelOf(vw, vh)
+                                    .ifBlank { StoragePaths.guessResolutionFromName(item.name) }
+                                DownloadRepository.putCachedVideoMeta(path, item.sizeBytes, dur.coerceAtLeast(0L), res)
+                            } catch (_: Exception) {
+                                if (res.isBlank()) {
+                                    res = StoragePaths.guessResolutionFromName(item.name)
+                                }
+                            } finally {
+                                try { mmr.release() } catch (_: Exception) {}
                             }
-                        } catch (_: Exception) {
-                        } finally {
-                            try { mmr.release() } catch (_: Exception) {}
                         }
                     }
-                    bitmap to dur
+                    Triple(bitmap, dur, res)
                 }
 
                 if (bmp != null) memCache.put(path, bmp)
@@ -386,8 +452,12 @@ class VideosViewController(
                     durationCache[path] = durMs
                     item.durationMs = durMs
                 }
+                if (resLabel.isNotBlank()) {
+                    item.resolution = resLabel
+                }
                 if (boundPath == path) {
                     if (bmp != null) ivThumb.setImageBitmap(bmp)
+                    bindResolutionBadge(item.resolution)
                     if (durMs > 0L) {
                         tvDurBadge.text = StoragePaths.formatDurationSec(durMs / 1000L)
                         tvDurBadge.visibility = View.VISIBLE

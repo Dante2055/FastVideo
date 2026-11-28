@@ -3,6 +3,7 @@ package com.jinbit.fastvideo.download
 import android.content.Context
 import android.content.SharedPreferences
 import com.jinbit.fastvideo.model.BookmarkItem
+import com.jinbit.fastvideo.model.CachedVideoMeta
 import com.jinbit.fastvideo.model.DownloadTask
 import com.jinbit.fastvideo.model.TaskStatus
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -11,11 +12,14 @@ import kotlinx.coroutines.flow.asStateFlow
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
+import java.util.concurrent.ConcurrentHashMap
 
 object DownloadRepository {
     private lateinit var appContext: Context
     private lateinit var prefs: SharedPreferences
+    private lateinit var metaPrefs: SharedPreferences
     private lateinit var tasksFile: File
+    private val videoMetaMemCache = ConcurrentHashMap<String, CachedVideoMeta>()
 
     private val _tasks = MutableStateFlow<List<DownloadTask>>(emptyList())
     val tasks: StateFlow<List<DownloadTask>> = _tasks.asStateFlow()
@@ -26,7 +30,9 @@ object DownloadRepository {
     fun init(context: Context) {
         appContext = context.applicationContext
         prefs = appContext.getSharedPreferences("fastvideo_prefs", Context.MODE_PRIVATE)
+        metaPrefs = appContext.getSharedPreferences("fastvideo_video_meta", Context.MODE_PRIVATE)
         tasksFile = File(appContext.filesDir, "download_tasks.json")
+        loadVideoMetaCache()
         _threadCount.value = prefs.getInt("hls_threads", 24).coerceIn(1, 32)
         if (!prefs.getBoolean("adblock_reset_v120", false)) {
             prefs.edit().putBoolean("adblock_enabled", true).putBoolean("adblock_reset_v120", true).apply()
@@ -180,6 +186,35 @@ object DownloadRepository {
 
     fun setPlayerPlaylistSort(modeOrdinal: Int) {
         prefs.edit().putInt("player_playlist_sort", modeOrdinal.coerceIn(0, 2)).apply()
+    }
+
+    private fun metaKey(path: String, sizeBytes: Long): String = "$path|$sizeBytes"
+
+    private fun loadVideoMetaCache() {
+        try {
+            for ((k, rawVal) in metaPrefs.all) {
+                val s = rawVal as? String ?: continue
+                val sep = s.indexOf('|')
+                if (sep <= 0) continue
+                val dur = s.substring(0, sep).toLongOrNull() ?: continue
+                val res = s.substring(sep + 1)
+                videoMetaMemCache[k] = CachedVideoMeta(dur, res)
+            }
+        } catch (_: Exception) {
+        }
+    }
+
+    fun getCachedVideoMeta(path: String, sizeBytes: Long): CachedVideoMeta? {
+        return videoMetaMemCache[metaKey(path, sizeBytes)]
+    }
+
+    fun putCachedVideoMeta(path: String, sizeBytes: Long, durationMs: Long, resolution: String) {
+        val k = metaKey(path, sizeBytes)
+        val meta = CachedVideoMeta(durationMs, resolution)
+        val prev = videoMetaMemCache.put(k, meta)
+        if (prev != meta && ::metaPrefs.isInitialized) {
+            metaPrefs.edit().putString(k, "$durationMs|$resolution").apply()
+        }
     }
 
     fun getBookmarks(): List<BookmarkItem> {
