@@ -143,11 +143,11 @@ class HlsSniffer(
         if (!seenUrls.add(canonical)) return
 
         val effPageUrl = pageUrl.ifBlank { activePageUrl }
-        val headers = buildMediaHeaders(canonical, effPageUrl, requestHeaders)
         val initialTitle = cleanWebTitle(pageTitle).ifBlank { activePageTitle }
 
         scope.launch {
             try {
+                val headers = buildMediaHeaders(canonical, effPageUrl, requestHeaders)
                 if (isM3u8) {
                     parseHlsUrl(canonical, effPageUrl, initialTitle, headers)
                 } else {

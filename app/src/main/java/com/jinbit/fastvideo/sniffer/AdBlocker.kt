@@ -119,7 +119,11 @@ object AdBlocker {
         "pangle.io",
         "pangleglobal.com",
         "ad.deepthought.industries",
-        "mc.yandex.ru"
+        "mc.yandex.ru",
+        "hm.baidu.com",
+        "fclick.baidu.com",
+        "pos.baidu.com",
+        "cpro.baidu.com"
     )
 
     private val BLOCKED_URL_KEYWORDS = listOf(

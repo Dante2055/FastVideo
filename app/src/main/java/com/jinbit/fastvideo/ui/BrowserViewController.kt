@@ -924,6 +924,8 @@ class BrowserViewController(
                     return false;
                 }
 
+                var cleanSeen = window.__fvCleanSeen || (window.__fvCleanSeen = typeof WeakSet !== 'undefined' ? new WeakSet() : null);
+
                 function sweepRoot(root) {
                     if (!$adEnabled || !root || !root.querySelectorAll) return;
                     injectCssInto(root);
@@ -936,8 +938,8 @@ class BrowserViewController(
                         var idCls = (f.id || '') + ' ' + (f.className || '');
                         var h = f.offsetHeight || parseInt(f.getAttribute('height') || '0', 10);
                         var allowFs = f.hasAttribute('allowfullscreen') || f.hasAttribute('webkitallowfullscreen');
-                        var fcs = window.getComputedStyle(f);
-                        var isBlankOverlay = !allowFs && (!src || src === 'about:blank') &&
+                        var fcs = (!allowFs && (!src || src === 'about:blank')) ? window.getComputedStyle(f) : null;
+                        var isBlankOverlay = fcs &&
                             (fcs.position === 'fixed' || fcs.position === 'absolute') &&
                             parseInt(fcs.zIndex || '0', 10) >= 9999;
                         if (AD_RE.test(src) || AD_RE.test(idCls) || isBlankOverlay ||
@@ -951,15 +953,19 @@ class BrowserViewController(
                         var el = nodes[j];
                         if (!el.isConnected) continue;
                         if (el.shadowRoot) sweepRoot(el.shadowRoot);
-                        if (isProtectedMoviePlayer(el) || isSiteNavigationOrUi(el)) continue;
+                        if (cleanSeen && cleanSeen.has(el)) continue;
 
                         if (el.tagName === 'A') {
                             var href = el.getAttribute('href') || '';
                             if (href && (AD_RE.test(href) || href.indexOf('/out/') !== -1) && el.querySelector('img, video, picture, canvas')) {
                                 killNode(el);
+                            } else if (cleanSeen) {
+                                cleanSeen.add(el);
                             }
                             continue;
                         }
+
+                        if (el.childElementCount > 28) continue;
 
                         var cs = window.getComputedStyle(el);
                         if (!el.id && !el.className &&
@@ -969,32 +975,42 @@ class BrowserViewController(
                             var isInvisible = parseFloat(cs.opacity || '1') < 0.05 ||
                                 cs.backgroundColor === 'transparent' || cs.backgroundColor === 'rgba(0, 0, 0, 0)';
                             if (isInvisible && r0.width >= window.innerWidth * 0.5 && r0.height >= window.innerHeight * 0.4 &&
-                                (el.innerText || '').trim() === '' &&
+                                (el.textContent || '').trim() === '' &&
                                 !el.querySelector('video, iframe, input, button, img, canvas, svg')) {
                                 killNode(el);
                                 continue;
                             }
                         }
-                        if (cs.position === 'fixed' || cs.position === 'sticky') {
-                            var rect = el.getBoundingClientRect();
-                            if (rect.height > 30 && rect.height < 380 && rect.top > window.innerHeight * 0.35) {
-                                var txt = (el.innerText || '').trim();
-                                if (isCamCardText(txt) || isDualLiveCamBanner(el) ||
-                                    txt.indexOf('直播') !== -1 || /\bLIVE\b/.test(txt) ||
-                                    el.querySelectorAll('video').length >= 1 ||
-                                    el.querySelector('img[src*="doppio"], img[src*="strpst"], img[src*="bcrncdn"], video[src*="doppio"], a[href*="myavlive"], a[href*="xlivrdr"], a[href*="stripchat"], a[href*="tsyndicate"]')) {
-                                    killNode(el);
-                                    continue;
-                                }
-                            }
+
+                        var isFixed = cs.position === 'fixed' || cs.position === 'sticky';
+                        var h2 = el.offsetHeight;
+                        if (!isFixed && (h2 <= 40 || h2 >= 460)) {
+                            if (cleanSeen && h2 > 0) cleanSeen.add(el);
+                            continue;
                         }
 
-                        var h2 = el.offsetHeight;
-                        if (h2 > 40 && h2 < 460) {
-                            var t2 = (el.innerText || '').trim();
-                            if (isCamCardText(t2) || isDualLiveCamBanner(el)) {
+                        var rawTxt = (el.textContent || '').trim();
+                        var hasSuspiciousSignal = isCamCardText(rawTxt) || isDualLiveCamBanner(el) ||
+                            (isFixed && (rawTxt.indexOf('直播') !== -1 || /\bLIVE\b/.test(rawTxt) || el.querySelector('video') !== null));
+                        if (!hasSuspiciousSignal) {
+                            if (cleanSeen && h2 > 0) cleanSeen.add(el);
+                            continue;
+                        }
+
+                        if (isProtectedMoviePlayer(el) || isSiteNavigationOrUi(el)) {
+                            if (cleanSeen) cleanSeen.add(el);
+                            continue;
+                        }
+
+                        if (isFixed) {
+                            var rect = el.getBoundingClientRect();
+                            if (rect.height > 30 && rect.height < 380 && rect.top > window.innerHeight * 0.35) {
                                 killNode(el);
+                                continue;
                             }
+                        }
+                        if (h2 > 40 && h2 < 460 && (isCamCardText(rawTxt) || isDualLiveCamBanner(el))) {
+                            killNode(el);
                         }
                     }
                 }
@@ -1011,7 +1027,11 @@ class BrowserViewController(
                         if (typeof window.guid === 'string' && /^[0-9a-f]{32}$/i.test(window.guid)) {
                             cGuid = window.guid;
                         }
-                        FastVideoBridge.onPageMeta(location.href, document.title || '', thumb, cGuid);
+                        var metaKey = location.href + '|' + (document.title || '') + '|' + thumb + '|' + cGuid;
+                        if (window.__fvLastMeta !== metaKey) {
+                            window.__fvLastMeta = metaKey;
+                            FastVideoBridge.onPageMeta(location.href, document.title || '', thumb, cGuid);
+                        }
                     } catch(e) {}
                 }
 
@@ -1071,7 +1091,7 @@ class BrowserViewController(
                         if (w > 0 && w < window.innerWidth * 0.54) return true;
                         var p = v.parentElement;
                         for (var d = 0; d < 4 && p; d++) {
-                            var t = (p.innerText || '').trim();
+                            var t = (p.textContent || '').trim();
                             if (t.length > 0 && t.length < 200 && (t.indexOf('直播') !== -1 || /\bLIVE\b/.test(t))) {
                                 return true;
                             }
@@ -1093,12 +1113,11 @@ class BrowserViewController(
                             sweepTimer = setTimeout(function() {
                                 sweepTimer = null;
                                 sweepAds();
-                            }, 180);
+                            }, 280);
                         });
                         mo.observe(document.documentElement || document, { childList: true, subtree: true });
                     } catch(e) {}
                     setInterval(function() {
-                        sweepAds();
                         extractMetaAndReport();
                         var vids = document.querySelectorAll('video, source');
                         for (var i = 0; i < vids.length; i++) {
@@ -1107,11 +1126,10 @@ class BrowserViewController(
                             if (isAdOrThumbVideo(ownerVid)) continue;
                             report(v.currentSrc || v.src);
                         }
-                    }, 1000);
+                    }, 2000);
                 }
                 extractMetaAndReport();
                 sweepAds();
-                setTimeout(function() { extractMetaAndReport(); sweepAds(); }, 400);
             })();
         """.trimIndent()
         view.evaluateJavascript(js, null)
@@ -1174,8 +1192,10 @@ class BrowserViewController(
     private fun syncActiveTabUi() {
         val tab = currentTab() ?: return
         btnTabCount.text = tabs.size.toString()
-        webContainer.removeAllViews()
-        webContainer.addView(tab.webView, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
+        if (webContainer.childCount != 1 || webContainer.getChildAt(0) !== tab.webView) {
+            webContainer.removeAllViews()
+            webContainer.addView(tab.webView, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
+        }
 
         if (tab.isHomeVisible) {
             startPageOverlay.visibility = View.VISIBLE
