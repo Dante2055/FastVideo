@@ -779,6 +779,19 @@ class BrowserViewController(
                 isUserGesture: Boolean,
                 resultMsg: Message?
             ): Boolean {
+                if (isUserGesture && view != null) {
+                    val hit = view.hitTestResult
+                    if (hit.type == WebView.HitTestResult.SRC_ANCHOR_TYPE ||
+                        hit.type == WebView.HitTestResult.SRC_IMAGE_ANCHOR_TYPE
+                    ) {
+                        val target = hit.extra.orEmpty()
+                        if ((target.startsWith("http://") || target.startsWith("https://")) &&
+                            !AdBlocker.shouldBlockNavigation(tabRef.currentUrl, target)
+                        ) {
+                            view.loadUrl(target)
+                        }
+                    }
+                }
                 return false
             }
         }
@@ -805,7 +818,7 @@ class BrowserViewController(
         val adEnabled = if (AdBlocker.enabled) "true" else "false"
         val js = """
             (function() {
-                var AD_RE = /tsyndicate|tscprts|doppio|bcrncdn|strpst|stripst|stripchat|xlivrdr|myavlive|rmhfrtnd|mnaspm|chaturbate|highwebmedia|bongacams|livejasmin|awempire|naiadsystems|lovense|exoclick|exosrv|magsrv|realsrv|juicyads|jads\.co|adsterra|clickadilla|trafficjunky|adtng|trafficstars|popads|popcash|hilltopads|spot_id=|\/api\/cams/i;
+                var AD_RE = /tsyndicate|tscprts|doppio|bcrncdn|strpst|stripst|stripchat|xlivrdr|myavlive|rmhfrtnd|mnaspm|chaturbate|highwebmedia|bongacams|livejasmin|awempire|naiadsystems|lovense|exoclick|exosrv|magsrv|realsrv|juicyads|jads\.co|adsterra|clickadilla|trafficjunky|adtng|trafficstars|popads|popcash|hilltopads|carettareagent|pallingwiddergypsied|mistymeat|kosher-replacement|illexamination|\?iframeId=|spot_id=|\/api\/cams/i;
 
                 if ($adEnabled) {
                     try { window.open = function() { return null; }; } catch(e) {}
@@ -918,12 +931,16 @@ class BrowserViewController(
                     var iframes = root.querySelectorAll('iframe');
                     for (var i = 0; i < iframes.length; i++) {
                         var f = iframes[i];
-                        if (f.closest && f.closest('.plyr, #player')) continue;
+                        if (f.closest && f.closest('.plyr, #player, .MacPlayer, .myui-player__item')) continue;
                         var src = f.getAttribute('src') || f.getAttribute('data-src') || '';
                         var idCls = (f.id || '') + ' ' + (f.className || '');
                         var h = f.offsetHeight || parseInt(f.getAttribute('height') || '0', 10);
                         var allowFs = f.hasAttribute('allowfullscreen') || f.hasAttribute('webkitallowfullscreen');
-                        if (AD_RE.test(src) || AD_RE.test(idCls) ||
+                        var fcs = window.getComputedStyle(f);
+                        var isBlankOverlay = !allowFs && (!src || src === 'about:blank') &&
+                            (fcs.position === 'fixed' || fcs.position === 'absolute') &&
+                            parseInt(fcs.zIndex || '0', 10) >= 9999;
+                        if (AD_RE.test(src) || AD_RE.test(idCls) || isBlankOverlay ||
                             (!allowFs && (!src || src === 'about:blank') && h > 0 && h <= 320)) {
                             killNode(f);
                         }
@@ -945,6 +962,19 @@ class BrowserViewController(
                         }
 
                         var cs = window.getComputedStyle(el);
+                        if (!el.id && !el.className &&
+                            (cs.position === 'fixed' || cs.position === 'absolute') &&
+                            parseInt(cs.zIndex || '0', 10) >= 900) {
+                            var r0 = el.getBoundingClientRect();
+                            var isInvisible = parseFloat(cs.opacity || '1') < 0.05 ||
+                                cs.backgroundColor === 'transparent' || cs.backgroundColor === 'rgba(0, 0, 0, 0)';
+                            if (isInvisible && r0.width >= window.innerWidth * 0.5 && r0.height >= window.innerHeight * 0.4 &&
+                                (el.innerText || '').trim() === '' &&
+                                !el.querySelector('video, iframe, input, button, img, canvas, svg')) {
+                                killNode(el);
+                                continue;
+                            }
+                        }
                         if (cs.position === 'fixed' || cs.position === 'sticky') {
                             var rect = el.getBoundingClientRect();
                             if (rect.height > 30 && rect.height < 380 && rect.top > window.innerHeight * 0.35) {

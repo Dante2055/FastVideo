@@ -76,7 +76,12 @@ object AdBlocker {
         "eroadvertising.",
         "spotscenered.",
         "onclickalgo.",
-        "onclickperformance."
+        "onclickperformance.",
+        "carettareagent.",
+        "pallingwiddergypsied.",
+        "mistymeat.",
+        "kosher-replacement.",
+        "illexamination."
     )
 
     private val BLOCKED_SUFFIXES = listOf(
@@ -96,6 +101,8 @@ object AdBlocker {
         "googleadservices.com",
         "googletagservices.com",
         "adservice.google.com",
+        "imasdk.googleapis.com",
+        "2mdn.net",
         "jads.co",
         "popads.net",
         "popcash.net",
@@ -137,7 +144,8 @@ object AdBlocker {
         "exo_slider",
         "exo-native",
         "spot_id=",
-        "utm_medium=cams"
+        "utm_medium=cams",
+        "?iframeid="
     )
 
     fun isAdUrl(url: String?): Boolean {
@@ -152,6 +160,8 @@ object AdBlocker {
             return false
         }
         if (BLOCKED_URL_KEYWORDS.any { lower.contains(it) }) return true
+        // Rotating-domain AdCash anti-adblock popunder payload (/gd/<zoneId>?md=eyJ...)
+        if (lower.contains("/gd/") && lower.contains("?md=eyj")) return true
         if (host.isEmpty()) return false
         if (BLOCKED_HOST_TOKENS.any { host.contains(it) }) return true
         return BLOCKED_SUFFIXES.any { suffix ->
