@@ -100,6 +100,9 @@ object AdBlocker {
         "googlesyndication.com",
         "googleadservices.com",
         "googletagservices.com",
+        "googletagmanager.com",
+        "google-analytics.com",
+        "analytics.google.com",
         "adservice.google.com",
         "imasdk.googleapis.com",
         "2mdn.net",
@@ -149,6 +152,7 @@ object AdBlocker {
         "exo-native",
         "spot_id=",
         "utm_medium=cams",
+        "utm_campaign=cams",
         "?iframeid="
     )
 
@@ -188,11 +192,7 @@ object AdBlocker {
                 val curHost = Uri.parse(currentPageUrl).host?.lowercase()?.removePrefix("www.").orEmpty()
                 val dstHost = Uri.parse(targetUrl).host?.lowercase()?.removePrefix("www.").orEmpty()
                 if (curHost.isNotBlank() && dstHost.isNotBlank() && curHost != dstHost) {
-                    val siteToken = curHost.substringBefore('.')
-                    if (siteToken.length >= 4 && lower.contains("utm_source=$siteToken")) {
-                        return true
-                    }
-                    if (lower.contains("live") && (lower.contains("cam") || lower.contains("girl") || lower.contains("chat"))) {
+                    if (dstHost.contains("live") && (dstHost.contains("cam") || dstHost.contains("girl") || dstHost.contains("chat"))) {
                         return true
                     }
                 }

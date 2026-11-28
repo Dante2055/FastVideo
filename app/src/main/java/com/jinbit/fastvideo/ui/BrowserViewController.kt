@@ -12,8 +12,11 @@ import android.graphics.Path
 import android.graphics.PixelFormat
 import android.graphics.RectF
 import android.graphics.Typeface
+import android.graphics.drawable.ClipDrawable
+import android.graphics.drawable.ColorDrawable
 import android.graphics.drawable.Drawable
 import android.graphics.drawable.GradientDrawable
+import android.graphics.drawable.LayerDrawable
 import android.os.Handler
 import android.os.Looper
 import android.os.Message
@@ -34,6 +37,7 @@ import android.view.inputmethod.InputMethodManager
 import android.webkit.CookieManager
 import android.webkit.JavascriptInterface
 import android.webkit.WebChromeClient
+import android.webkit.WebResourceError
 import android.webkit.WebResourceRequest
 import android.webkit.WebResourceResponse
 import android.webkit.WebSettings
@@ -70,7 +74,11 @@ class BrowserViewController(
         var isHomeVisible: Boolean = true,
         var isLoading: Boolean = false,
         var currentUrl: String = "",
-        var currentTitle: String = "起始页"
+        var currentTitle: String = "起始页",
+        var pendingLoadUrl: String = "",
+        var pageStartedForLoad: Boolean = false,
+        var autoRetryCount: Int = 0,
+        var connectWatchdog: Runnable? = null
     )
 
     private enum class AddressActionState { RELOAD, STOP, GO }
@@ -169,6 +177,11 @@ class BrowserViewController(
         val btnHome = toolbarVectorBtn(ToolbarIconKind.HOME, widthDp = 42, contentDesc = "主页") {
             dismissUrlInputAndKeyboard()
             val tab = currentTab() ?: return@toolbarVectorBtn
+            tab.connectWatchdog?.let { mainHandler.removeCallbacks(it) }
+            tab.pendingLoadUrl = ""
+            tab.webView.stopLoading()
+            tab.isLoading = false
+            webProgressBar.visibility = View.GONE
             pauseWebViewMedia(tab.webView)
             tab.isHomeVisible = true
             syncActiveTabUi()
@@ -250,6 +263,8 @@ class BrowserViewController(
                         val tab = currentTab() ?: return@setOnClickListener
                         if (tab.isHomeVisible) return@setOnClickListener
                         if (tab.isLoading) {
+                            tab.connectWatchdog?.let { mainHandler.removeCallbacks(it) }
+                            tab.pendingLoadUrl = ""
                             tab.webView.stopLoading()
                             tab.isLoading = false
                             webProgressBar.visibility = View.GONE
@@ -335,9 +350,15 @@ class BrowserViewController(
 
         webProgressBar = ProgressBar(context, null, android.R.attr.progressBarStyleHorizontal).apply {
             max = 100
+            val bg = ColorDrawable(Color.parseColor("#E8EEF3"))
+            val fg = ClipDrawable(ColorDrawable(Color.parseColor("#18B368")), Gravity.START, ClipDrawable.HORIZONTAL)
+            progressDrawable = LayerDrawable(arrayOf(bg, fg)).apply {
+                setId(0, android.R.id.background)
+                setId(1, android.R.id.progress)
+            }
             visibility = View.GONE
         }
-        pageCol.addView(webProgressBar, LinearLayout.LayoutParams(MATCH_PARENT, dp(2)))
+        pageCol.addView(webProgressBar, LinearLayout.LayoutParams(MATCH_PARENT, dp(3)))
 
         val contentStack = FrameLayout(context).apply {
             setBackgroundColor(Color.parseColor("#F5F7FA"))
@@ -419,9 +440,19 @@ class BrowserViewController(
             return
         }
         mainHandler.removeCallbacks(stopRefreshSpinnerRunnable)
+        tab.connectWatchdog?.let { mainHandler.removeCallbacks(it) }
+        tab.isLoading = true
+        tab.pendingLoadUrl = tab.currentUrl
+        tab.pageStartedForLoad = false
+        tab.autoRetryCount = 0
         if (showSwipeSpinner) {
             swipeRefresh.isRefreshing = true
             mainHandler.postDelayed(stopRefreshSpinnerRunnable, 6000L)
+        }
+        if (currentTab()?.id == tab.id) {
+            webProgressBar.progress = 15
+            webProgressBar.visibility = View.VISIBLE
+            updateUrlActionIcons(false)
         }
         tab.webView.reload()
     }
@@ -719,19 +750,60 @@ class BrowserViewController(
 
             override fun onPageStarted(view: WebView, url: String?, favicon: Bitmap?) {
                 val u = url.orEmpty()
+                if (u == "about:blank" && tabRef.pendingLoadUrl.isNotBlank() && !tabRef.pageStartedForLoad) {
+                    return
+                }
+                tabRef.connectWatchdog?.let { mainHandler.removeCallbacks(it) }
+                tabRef.pageStartedForLoad = true
                 tabRef.currentUrl = u
                 tabRef.isLoading = true
                 sniffer.onPageReset(u)
                 if (currentTab()?.id == tabRef.id) {
                     dismissUrlInputAndKeyboard()
                     urlInput.setText(u)
+                    if (webProgressBar.progress < 18) webProgressBar.progress = 18
+                    webProgressBar.visibility = View.VISIBLE
                     updateUrlActionIcons(false)
                 }
-                injectMediaHookJs(view)
+                injectMediaHookJs(view, runInitialSweep = false)
+            }
+
+            override fun onReceivedError(
+                view: WebView,
+                request: WebResourceRequest,
+                error: WebResourceError
+            ) {
+                super.onReceivedError(view, request, error)
+                if (!request.isForMainFrame) return
+                val failedUrl = request.url?.toString().orEmpty()
+                val transient = when (error.errorCode) {
+                    ERROR_HOST_LOOKUP,
+                    ERROR_CONNECT,
+                    ERROR_IO,
+                    ERROR_TIMEOUT,
+                    ERROR_UNKNOWN -> true
+                    else -> false
+                }
+                if (transient &&
+                    (failedUrl.startsWith("http://") || failedUrl.startsWith("https://")) &&
+                    tabRef.autoRetryCount < 1
+                ) {
+                    tabRef.autoRetryCount++
+                    mainHandler.postDelayed({
+                        if (!tabRef.isHomeVisible) {
+                            loadUrlInTab(tabRef, failedUrl, resetRetry = false)
+                        }
+                    }, 350L)
+                }
             }
 
             override fun onPageFinished(view: WebView, url: String?) {
                 val u = url.orEmpty()
+                if (u == "about:blank" && tabRef.pendingLoadUrl.isNotBlank() && !tabRef.pageStartedForLoad) {
+                    return
+                }
+                tabRef.connectWatchdog?.let { mainHandler.removeCallbacks(it) }
+                tabRef.pendingLoadUrl = ""
                 tabRef.currentUrl = u
                 tabRef.isLoading = false
                 tabRef.currentTitle = view.title.orEmpty().ifBlank { u }
@@ -740,21 +812,28 @@ class BrowserViewController(
                     if (!urlInput.hasFocus()) {
                         urlInput.setText(u)
                     }
+                    webProgressBar.visibility = View.GONE
                     mainHandler.removeCallbacks(stopRefreshSpinnerRunnable)
                     swipeRefresh.isRefreshing = false
                     updateUrlActionIcons(urlInput.hasFocus())
                 }
-                injectMediaHookJs(view)
+                injectMediaHookJs(view, runInitialSweep = true)
             }
         }
 
         wv.webChromeClient = object : WebChromeClient() {
             override fun onProgressChanged(view: WebView?, newProgress: Int) {
-                val loadingNow = newProgress in 1..99
+                val vUrl = view?.url.orEmpty()
+                if (!tabRef.pageStartedForLoad && tabRef.pendingLoadUrl.isNotBlank() &&
+                    newProgress == 100 && (vUrl.isBlank() || vUrl == "about:blank")
+                ) {
+                    return
+                }
+                val loadingNow = newProgress in 1..99 || (!tabRef.pageStartedForLoad && tabRef.pendingLoadUrl.isNotBlank())
                 val stateFlipped = (tabRef.isLoading != loadingNow)
                 tabRef.isLoading = loadingNow
                 if (currentTab()?.id == tabRef.id) {
-                    webProgressBar.progress = newProgress
+                    webProgressBar.progress = if (loadingNow) newProgress.coerceAtLeast(15) else newProgress
                     webProgressBar.visibility = if (loadingNow) View.VISIBLE else View.GONE
                     if (newProgress >= 85 && swipeRefresh.isRefreshing) {
                         mainHandler.removeCallbacks(stopRefreshSpinnerRunnable)
@@ -779,20 +858,61 @@ class BrowserViewController(
                 isUserGesture: Boolean,
                 resultMsg: Message?
             ): Boolean {
-                if (isUserGesture && view != null) {
-                    val hit = view.hitTestResult
-                    if (hit.type == WebView.HitTestResult.SRC_ANCHOR_TYPE ||
-                        hit.type == WebView.HitTestResult.SRC_IMAGE_ANCHOR_TYPE
-                    ) {
-                        val target = hit.extra.orEmpty()
-                        if ((target.startsWith("http://") || target.startsWith("https://")) &&
-                            !AdBlocker.shouldBlockNavigation(tabRef.currentUrl, target)
-                        ) {
-                            view.loadUrl(target)
+                if (!isUserGesture || view == null) return false
+                val hit = view.hitTestResult
+                if (hit.type == WebView.HitTestResult.SRC_ANCHOR_TYPE ||
+                    hit.type == WebView.HitTestResult.SRC_IMAGE_ANCHOR_TYPE
+                ) {
+                    val target = hit.extra.orEmpty()
+                    if (target.startsWith("http://") || target.startsWith("https://")) {
+                        if (!AdBlocker.shouldBlockNavigation(tabRef.currentUrl, target)) {
+                            loadUrlInTab(tabRef, target)
                         }
+                        return false
                     }
                 }
-                return false
+                val transport = resultMsg?.obj as? WebView.WebViewTransport ?: return false
+                val tempWv = WebView(context)
+                var handled = false
+                fun cleanupTemp() {
+                    try {
+                        tempWv.stopLoading()
+                        tempWv.webViewClient = WebViewClient()
+                        tempWv.destroy()
+                    } catch (_: Exception) {
+                    }
+                }
+                fun routePopupUrl(rawUrl: String?) {
+                    if (handled) return
+                    val target = rawUrl.orEmpty()
+                    if (target.isBlank() || target == "about:blank") return
+                    handled = true
+                    cleanupTemp()
+                    if ((target.startsWith("http://") || target.startsWith("https://")) &&
+                        !AdBlocker.shouldBlockNavigation(tabRef.currentUrl, target)
+                    ) {
+                        loadUrlInTab(tabRef, target)
+                    }
+                }
+                tempWv.webViewClient = object : WebViewClient() {
+                    override fun shouldOverrideUrlLoading(v: WebView, request: WebResourceRequest): Boolean {
+                        routePopupUrl(request.url?.toString())
+                        return true
+                    }
+
+                    override fun onPageStarted(v: WebView, url: String?, favicon: Bitmap?) {
+                        routePopupUrl(url)
+                    }
+                }
+                transport.webView = tempWv
+                resultMsg.sendToTarget()
+                mainHandler.postDelayed({
+                    if (!handled) {
+                        handled = true
+                        cleanupTemp()
+                    }
+                }, 4000L)
+                return true
             }
         }
 
@@ -814,15 +934,26 @@ class BrowserViewController(
         }
     }
 
-    private fun injectMediaHookJs(view: WebView) {
+    private fun injectMediaHookJs(view: WebView, runInitialSweep: Boolean = true) {
         val adEnabled = if (AdBlocker.enabled) "true" else "false"
+        val doSweep = if (runInitialSweep) "true" else "false"
         val js = """
             (function() {
                 var AD_RE = /tsyndicate|tscprts|doppio|bcrncdn|strpst|stripst|stripchat|xlivrdr|myavlive|rmhfrtnd|mnaspm|chaturbate|highwebmedia|bongacams|livejasmin|awempire|naiadsystems|lovense|exoclick|exosrv|magsrv|realsrv|juicyads|jads\.co|adsterra|clickadilla|trafficjunky|adtng|trafficstars|popads|popcash|hilltopads|carettareagent|pallingwiddergypsied|mistymeat|kosher-replacement|illexamination|\?iframeId=|spot_id=|\/api\/cams/i;
+                var NAV_AD_RE = /\/out\/|aff_id=|popunder=|utm_medium=cams|utm_campaign=cams/i;
 
-                if ($adEnabled) {
-                    try { window.open = function() { return null; }; } catch(e) {}
-                }
+                try {
+                    window.open = function(u) {
+                        if (!u || typeof u !== 'string') return null;
+                        if ($adEnabled && navigator.userActivation && !navigator.userActivation.isActive) return null;
+                        var abs = '';
+                        try { abs = new URL(u, location.href).href; } catch(e) { return null; }
+                        if (abs.indexOf('http://') !== 0 && abs.indexOf('https://') !== 0) return null;
+                        if ($adEnabled && (AD_RE.test(abs) || NAV_AD_RE.test(abs))) return null;
+                        location.href = abs;
+                        return null;
+                    };
+                } catch(e) {}
 
                 function injectCssInto(root) {
                     if (!$adEnabled || !root || (root.getElementById && root.getElementById('__fv_adblock_style'))) return;
@@ -924,6 +1055,16 @@ class BrowserViewController(
                     return false;
                 }
 
+                function hasCamVisualMedia(el) {
+                    if (!el || !el.querySelector) return false;
+                    if (el.querySelector('video, iframe, canvas')) return true;
+                    var imgs = el.querySelectorAll('img');
+                    for (var m = 0; m < imgs.length; m++) {
+                        if (imgs[m].offsetWidth >= 88 || imgs[m].offsetHeight >= 68) return true;
+                    }
+                    return false;
+                }
+
                 var cleanSeen = window.__fvCleanSeen || (window.__fvCleanSeen = typeof WeakSet !== 'undefined' ? new WeakSet() : null);
 
                 function sweepRoot(root) {
@@ -951,7 +1092,8 @@ class BrowserViewController(
                     var nodes = root.querySelectorAll('div, aside, section, ins, a');
                     for (var j = 0; j < nodes.length; j++) {
                         var el = nodes[j];
-                        if (!el.isConnected) continue;
+                        if (!el.isConnected || el.hidden) continue;
+                        if (el.closest && el.closest('[hidden], template')) continue;
                         if (el.shadowRoot) sweepRoot(el.shadowRoot);
                         if (cleanSeen && cleanSeen.has(el)) continue;
 
@@ -990,8 +1132,11 @@ class BrowserViewController(
                         }
 
                         var rawTxt = (el.textContent || '').trim();
-                        var hasSuspiciousSignal = isCamCardText(rawTxt) || isDualLiveCamBanner(el) ||
-                            (isFixed && (rawTxt.indexOf('直播') !== -1 || /\bLIVE\b/.test(rawTxt) || el.querySelector('video') !== null));
+                        var explicitCamToken = rawTxt.indexOf('♀') !== -1 || rawTxt.indexOf('⚤') !== -1 ||
+                            rawTxt.indexOf('♂') !== -1 || rawTxt.toLowerCase().indexOf('lovense') !== -1;
+                        var camVisual = explicitCamToken || hasCamVisualMedia(el);
+                        var hasSuspiciousSignal = (camVisual && (isCamCardText(rawTxt) || isDualLiveCamBanner(el))) ||
+                            (isFixed && camVisual && (rawTxt.indexOf('直播') !== -1 || /\bLIVE\b/.test(rawTxt) || el.querySelector('video') !== null));
                         if (!hasSuspiciousSignal) {
                             if (cleanSeen && h2 > 0) cleanSeen.add(el);
                             continue;
@@ -1002,14 +1147,14 @@ class BrowserViewController(
                             continue;
                         }
 
-                        if (isFixed) {
+                        if (isFixed && camVisual) {
                             var rect = el.getBoundingClientRect();
                             if (rect.height > 30 && rect.height < 380 && rect.top > window.innerHeight * 0.35) {
                                 killNode(el);
                                 continue;
                             }
                         }
-                        if (h2 > 40 && h2 < 460 && (isCamCardText(rawTxt) || isDualLiveCamBanner(el))) {
+                        if (h2 > 40 && h2 < 460 && camVisual && (isCamCardText(rawTxt) || isDualLiveCamBanner(el))) {
                             killNode(el);
                         }
                     }
@@ -1100,6 +1245,25 @@ class BrowserViewController(
                         return false;
                     }
 
+                    document.addEventListener('click', function(e) {
+                        if (e.defaultPrevented) return;
+                        var rawTarget = e.target;
+                        var elem = (rawTarget && rawTarget.nodeType === 1) ? rawTarget : (rawTarget && rawTarget.parentElement);
+                        if (!elem || !elem.closest) return;
+                        var a = elem.closest('a[href]');
+                        if (!a) return;
+                        var tgt = (a.getAttribute('target') || '').toLowerCase();
+                        if (tgt !== '_blank') return;
+                        var rawHref = (a.getAttribute('href') || '').trim();
+                        if (!rawHref || rawHref === '#' || rawHref.indexOf('javascript:') === 0) return;
+                        var absHref = '';
+                        try { absHref = new URL(rawHref, location.href).href; } catch(err) { return; }
+                        if (absHref.indexOf('http://') !== 0 && absHref.indexOf('https://') !== 0) return;
+                        e.preventDefault();
+                        if ($adEnabled && (AD_RE.test(absHref) || NAV_AD_RE.test(absHref))) return;
+                        location.href = absHref;
+                    }, false);
+
                     document.addEventListener('loadedmetadata', function(e) {
                         if (e.target && e.target.currentSrc) {
                             if (isAdOrThumbVideo(e.target)) return;
@@ -1109,6 +1273,7 @@ class BrowserViewController(
                     var sweepTimer = null;
                     try {
                         var mo = new MutationObserver(function() {
+                            if (document.readyState === 'loading') return;
                             if (sweepTimer) return;
                             sweepTimer = setTimeout(function() {
                                 sweepTimer = null;
@@ -1117,6 +1282,10 @@ class BrowserViewController(
                         });
                         mo.observe(document.documentElement || document, { childList: true, subtree: true });
                     } catch(e) {}
+                    document.addEventListener('DOMContentLoaded', function() {
+                        extractMetaAndReport();
+                        setTimeout(sweepAds, 80);
+                    });
                     setInterval(function() {
                         extractMetaAndReport();
                         var vids = document.querySelectorAll('video, source');
@@ -1128,8 +1297,10 @@ class BrowserViewController(
                         }
                     }, 2000);
                 }
-                extractMetaAndReport();
-                sweepAds();
+                if ($doSweep) {
+                    extractMetaAndReport();
+                    sweepAds();
+                }
             })();
         """.trimIndent()
         view.evaluateJavascript(js, null)
@@ -1180,13 +1351,38 @@ class BrowserViewController(
         loadUrlInTab(tab, url)
     }
 
-    private fun loadUrlInTab(tab: TabSession, url: String) {
+    private fun loadUrlInTab(tab: TabSession, url: String, resetRetry: Boolean = true) {
         dismissUrlInputAndKeyboard()
+        tab.connectWatchdog?.let { mainHandler.removeCallbacks(it) }
         tab.isHomeVisible = false
+        tab.isLoading = true
         tab.currentUrl = url
-        urlInput.setText(url)
-        tab.webView.loadUrl(url)
+        tab.pendingLoadUrl = url
+        tab.pageStartedForLoad = false
+        if (resetRetry) {
+            tab.autoRetryCount = 0
+        }
         syncActiveTabUi()
+        tab.webView.onResume()
+        tab.webView.resumeTimers()
+        if (currentTab()?.id == tab.id) {
+            urlInput.setText(url)
+            webProgressBar.progress = 15
+            webProgressBar.visibility = View.VISIBLE
+            updateUrlActionIcons(false)
+        }
+        val watchdog = Runnable {
+            if (!tab.isHomeVisible && tab.isLoading && !tab.pageStartedForLoad &&
+                tab.pendingLoadUrl == url && tab.autoRetryCount < 1
+            ) {
+                tab.autoRetryCount++
+                tab.webView.stopLoading()
+                tab.webView.loadUrl(url)
+            }
+        }
+        tab.connectWatchdog = watchdog
+        mainHandler.postDelayed(watchdog, 5500L)
+        tab.webView.loadUrl(url)
     }
 
     private fun syncActiveTabUi() {
@@ -1298,6 +1494,7 @@ class BrowserViewController(
                     }
                     else -> {
                         val removed = tabs.removeAt(activeTabIndex)
+                        removed.connectWatchdog?.let { mainHandler.removeCallbacks(it) }
                         pauseWebViewMedia(removed.webView)
                         removed.webView.destroy()
                         activeTabIndex = activeTabIndex.coerceAtMost(tabs.lastIndex)
