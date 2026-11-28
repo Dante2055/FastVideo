@@ -956,8 +956,18 @@ class BrowserViewController(
                 } catch(e) {}
 
                 function injectCssInto(root) {
-                    if (!$adEnabled || !root || (root.getElementById && root.getElementById('__fv_adblock_style'))) return;
-                    if (root.querySelector && root.querySelector('#__fv_adblock_style')) return;
+                    if (!$adEnabled || !root) return;
+                    var target = null;
+                    if (root.nodeType === 9) {
+                        target = root.head || (root.documentElement && root.documentElement.tagName === 'HTML' ? root.documentElement : null);
+                    } else if (root.nodeType === 11) {
+                        target = root;
+                    }
+                    if (!target || !target.appendChild) return;
+                    if ((root.getElementById && root.getElementById('__fv_adblock_style')) ||
+                        (root.querySelector && root.querySelector('#__fv_adblock_style'))) {
+                        return;
+                    }
                     var st = document.createElement('style');
                     st.id = '__fv_adblock_style';
                     st.textContent = [
@@ -971,8 +981,7 @@ class BrowserViewController(
                         '  display: none !important; visibility: hidden !important; height: 0 !important; max-height: 0 !important; overflow: hidden !important; pointer-events: none !important;',
                         '}'
                     ].join('\n');
-                    var target = root.head || root.documentElement || root;
-                    if (target && target.appendChild) target.appendChild(st);
+                    target.appendChild(st);
                 }
                 injectCssInto(document);
 
@@ -1273,6 +1282,9 @@ class BrowserViewController(
                     var sweepTimer = null;
                     try {
                         var mo = new MutationObserver(function() {
+                            if (document.head && !document.getElementById('__fv_adblock_style')) {
+                                injectCssInto(document);
+                            }
                             if (document.readyState === 'loading') return;
                             if (sweepTimer) return;
                             sweepTimer = setTimeout(function() {
@@ -1280,9 +1292,10 @@ class BrowserViewController(
                                 sweepAds();
                             }, 280);
                         });
-                        mo.observe(document.documentElement || document, { childList: true, subtree: true });
+                        mo.observe(document, { childList: true, subtree: true });
                     } catch(e) {}
                     document.addEventListener('DOMContentLoaded', function() {
+                        injectCssInto(document);
                         extractMetaAndReport();
                         setTimeout(sweepAds, 80);
                     });
