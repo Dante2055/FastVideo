@@ -10,7 +10,8 @@ data class MediaVariant(
     val bandwidth: Long,
     val estimatedBytes: Long,
     val url: String,
-    val isHls: Boolean
+    val isHls: Boolean,
+    val audioUrl: String? = null
 )
 
 data class SniffedMediaGroup(
@@ -69,6 +70,7 @@ data class DownloadTask(
     val title: String,
     val resolutionLabel: String,
     val sourceUrl: String,
+    val audioUrl: String? = null,
     val isHls: Boolean,
     val headers: Map<String, String>,
     val targetPath: String,

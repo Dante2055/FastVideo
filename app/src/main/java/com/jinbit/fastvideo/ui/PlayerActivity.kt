@@ -69,6 +69,7 @@ import androidx.media3.exoplayer.SeekParameters
 import androidx.media3.exoplayer.analytics.AnalyticsListener
 import androidx.media3.exoplayer.hls.HlsMediaSource
 import androidx.media3.exoplayer.mediacodec.MediaCodecSelector
+import androidx.media3.exoplayer.source.MergingMediaSource
 import androidx.media3.exoplayer.source.ProgressiveMediaSource
 import androidx.media3.exoplayer.video.MediaCodecVideoRenderer
 import androidx.media3.exoplayer.video.VideoRendererEventListener
@@ -156,6 +157,7 @@ class PlayerActivity : AppCompatActivity() {
     private var navHistoryCursor: Int = -1
 
     private var currentUriStr: String = ""
+    private var currentAudioUriStr: String? = null
     private var currentIsHls: Boolean = false
     private var currentHeaders: Map<String, String> = emptyMap()
     private var useSoftwareDecoder: Boolean = false
@@ -229,7 +231,9 @@ class PlayerActivity : AppCompatActivity() {
         useSoftwareDecoder = DownloadRepository.isDefaultSoftwareDecoder()
 
         val headers = parseHeadersJson(intent.getStringExtra(EXTRA_HEADERS_JSON))
+        val rawAudioUri = intent.getStringExtra(EXTRA_AUDIO_URI)?.trim()?.takeIf { it.isNotBlank() }
         currentUriStr = uriStr
+        currentAudioUriStr = rawAudioUri?.let { sanitizeOnlineStreamUrl(it) }
         currentIsHls = isHls
         currentHeaders = headers
 
@@ -971,10 +975,17 @@ class PlayerActivity : AppCompatActivity() {
             ProgressiveMediaSource.Factory(DefaultDataSource.Factory(this))
                 .createMediaSource(mediaItem)
         } else if (isHls) {
-            HlsMediaSource.Factory(StreamingMediaSupport.buildDataSourceFactory(headers))
+            val hlsFactory = HlsMediaSource.Factory(StreamingMediaSupport.buildDataSourceFactory(headers))
                 .setExtractorFactory(StreamingMediaSupport.buildHlsExtractorFactory())
                 .setAllowChunklessPreparation(true)
-                .createMediaSource(mediaItem)
+            val videoSource = hlsFactory.createMediaSource(mediaItem)
+            val separateAudio = currentAudioUriStr
+            if (!separateAudio.isNullOrBlank()) {
+                val audioSource = hlsFactory.createMediaSource(MediaItem.fromUri(Uri.parse(separateAudio)))
+                MergingMediaSource(true, videoSource, audioSource)
+            } else {
+                videoSource
+            }
         } else {
             ProgressiveMediaSource.Factory(StreamingMediaSupport.buildDataSourceFactory(headers))
                 .createMediaSource(mediaItem)
@@ -1628,6 +1639,7 @@ class PlayerActivity : AppCompatActivity() {
         }
         resumeKey = path
         currentUriStr = path
+        currentAudioUriStr = null
         currentIsHls = false
         currentHeaders = emptyMap()
         isLocalFile = true
@@ -2109,6 +2121,7 @@ class PlayerActivity : AppCompatActivity() {
 
     companion object {
         const val EXTRA_URI = "extra_uri"
+        const val EXTRA_AUDIO_URI = "extra_audio_uri"
         const val EXTRA_TITLE = "extra_title"
         const val EXTRA_IS_HLS = "extra_is_hls"
         const val EXTRA_IS_LOCAL = "extra_is_local"
@@ -2122,6 +2135,7 @@ class PlayerActivity : AppCompatActivity() {
         fun launchOnline(
             context: Context,
             url: String,
+            audioUrl: String? = null,
             title: String,
             isHls: Boolean,
             headers: Map<String, String>
@@ -2132,6 +2146,9 @@ class PlayerActivity : AppCompatActivity() {
             context.startActivity(
                 Intent(context, PlayerActivity::class.java).apply {
                     putExtra(EXTRA_URI, url)
+                    if (!audioUrl.isNullOrBlank()) {
+                        putExtra(EXTRA_AUDIO_URI, audioUrl)
+                    }
                     putExtra(EXTRA_TITLE, title)
                     putExtra(EXTRA_IS_HLS, isHls)
                     putExtra(EXTRA_IS_LOCAL, false)

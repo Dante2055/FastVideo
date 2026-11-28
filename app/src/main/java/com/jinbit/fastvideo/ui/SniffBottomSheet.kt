@@ -437,6 +437,7 @@ class SniffBottomSheet(
             PlayerActivity.launchOnline(
                 context = context,
                 url = variant.url,
+                audioUrl = variant.audioUrl,
                 title = "${group.displayTitle} (${variant.label})",
                 isHls = variant.isHls,
                 headers = group.headers
@@ -480,6 +481,7 @@ class SniffBottomSheet(
                 title = group.displayTitle,
                 resolutionLabel = variant.label,
                 sourceUrl = variant.url,
+                audioUrl = variant.audioUrl ?: existingTask.audioUrl,
                 isHls = variant.isHls,
                 headers = group.headers,
                 targetPath = targetFile.absolutePath,
@@ -491,6 +493,7 @@ class SniffBottomSheet(
                 title = group.displayTitle,
                 resolutionLabel = variant.label,
                 sourceUrl = variant.url,
+                audioUrl = variant.audioUrl,
                 isHls = variant.isHls,
                 headers = group.headers,
                 targetPath = targetFile.absolutePath,

@@ -23,6 +23,7 @@ class HlsSniffer(
 ) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val seenUrls = ConcurrentHashMap.newKeySet<String>()
+    private val seenAudioPlaylistPaths = ConcurrentHashMap.newKeySet<String>()
     private val seenCctvPids = ConcurrentHashMap.newKeySet<String>()
     private val groups = ArrayList<SniffedMediaGroup>()
 
@@ -41,6 +42,7 @@ class HlsSniffer(
         val oldKey = basePageKey(activePageUrl)
         if (newKey != oldKey) {
             seenUrls.clear()
+            seenAudioPlaylistPaths.clear()
             seenCctvPids.clear()
             synchronized(groups) {
                 groups.clear()
@@ -254,10 +256,15 @@ class HlsSniffer(
         if (!text.contains("#EXTM3U")) return
 
         if (text.contains("#EXT-X-STREAM-INF")) {
-            val rawVariants = parseMasterPlaylist(url, text)
+            val masterResult = parseMasterPlaylist(url, text)
+            val rawVariants = masterResult.variants
             if (rawVariants.isEmpty()) return
 
             rawVariants.forEach { seenUrls.add(it.url.substringBefore('#')) }
+            masterResult.audioUrls.forEach { aUrl ->
+                seenUrls.add(aUrl.substringBefore('#'))
+                seenAudioPlaylistPaths.add(aUrl.substringBefore('?'))
+            }
 
             val probeVariant = rawVariants.first()
             val mediaInfo = probeMediaPlaylist(probeVariant.url, headers)
@@ -291,6 +298,11 @@ class HlsSniffer(
             )
             addOrMergeGroup(group)
         } else if (text.contains("#EXTINF")) {
+            if (isAudioOnlyMediaPlaylist(url, text)) {
+                seenAudioPlaylistPaths.add(url.substringBefore('?'))
+                attachFallbackAudioToExistingGroup(pageUrl, url)
+                return
+            }
             val info = parseMediaPlaylistStats(url, text)
             if (isLiveCamSlidingStream(info, pageUrl)) return
             if (DownloadRepository.isShortClipFilterEnabled() && info.durationSec in 1L..15L && hasFeatureVideo()) return
@@ -371,10 +383,10 @@ class HlsSniffer(
             val existing = groups.firstOrNull { g ->
                 g.variants.any { it.url.substringBefore('?') in newChildPaths } ||
                     (basePageKey(g.pageUrl) == basePageKey(newGroup.pageUrl) &&
-                        g.variants.size <= 1 &&
+                        (g.variants.size <= 2 || g.variants.any { v -> v.url.substringBefore('?') in seenAudioPlaylistPaths }) &&
                         (g.durationSec <= 0L || (newGroup.durationSec > 0L && kotlin.math.abs(g.durationSec - newGroup.durationSec) <= 3L)))
             }
-            if (existing != null && newGroup.variants.size > 1) {
+            if (existing != null && newGroup.variants.isNotEmpty()) {
                 existing.variants.clear()
                 existing.variants.addAll(newGroup.variants)
                 if (newGroup.durationSec > 0) existing.durationSec = newGroup.durationSec
@@ -386,6 +398,19 @@ class HlsSniffer(
                 addedGroup = existing
             } else {
                 groups.add(newGroup)
+            }
+            // Strip any standalone audio-only group/variant that raced ahead of the Master playlist
+            groups.forEach { g ->
+                if (g.variants.size > 1) {
+                    g.variants.removeAll { v ->
+                        v.url.substringBefore('?') in seenAudioPlaylistPaths || isAudioOnlyPlaylistUrl(v.url)
+                    }
+                }
+            }
+            groups.removeAll { g ->
+                g.variants.isEmpty() || g.variants.all { v ->
+                    v.url.substringBefore('?') in seenAudioPlaylistPaths || isAudioOnlyPlaylistUrl(v.url)
+                }
             }
             sortAndPruneGroupsLocked()
             if (addedGroup != null && groups.none { it.id == addedGroup!!.id }) {
@@ -451,9 +476,102 @@ class HlsSniffer(
         onGroupsUpdated(snapshot, latest)
     }
 
-    private fun parseMasterPlaylist(masterUrl: String, text: String): List<MediaVariant> {
-        data class RawItem(val baseLabel: String, val height: Int, val bw: Long, val url: String)
+    private data class MasterParseResult(
+        val variants: List<MediaVariant>,
+        val audioUrls: List<String>
+    )
+
+    private data class AudioRendition(
+        val groupId: String,
+        val url: String,
+        val isDefault: Boolean,
+        val bitrateHint: Long
+    )
+
+    private fun isAudioOnlyPlaylistUrl(url: String): Boolean {
+        val clean = url.substringBefore('?')
+        return Regex("/(mp4a|audio|aac|opus|ac3|ec3)/|[_\\-]audio\\.m3u8$", RegexOption.IGNORE_CASE)
+            .containsMatchIn(clean)
+    }
+
+    private fun isAudioOnlyMediaPlaylist(playlistUrl: String, text: String): Boolean {
+        val clean = playlistUrl.substringBefore('?')
+        if (clean in seenAudioPlaylistPaths || isAudioOnlyPlaylistUrl(playlistUrl)) return true
+        var sawMediaSegment = false
+        for (raw in text.lineSequence()) {
+            val line = raw.trim()
+            if (line.isEmpty()) continue
+            if (line.startsWith("#EXT-X-MAP:")) {
+                val uri = Regex("URI=\"([^\"]+)\"").find(line)?.groupValues?.get(1).orEmpty()
+                if (isAudioOnlyPlaylistUrl(uri) || Regex("\\.(m4a|aac|mp3|opus|ac3|ec3|cmfa)(\\?|$)", RegexOption.IGNORE_CASE).containsMatchIn(uri)) {
+                    return true
+                }
+            } else if (!line.startsWith("#")) {
+                sawMediaSegment = true
+                if (isAudioOnlyPlaylistUrl(line) || Regex("\\.(m4a|aac|mp3|opus|ac3|ec3|cmfa)(\\?|$)", RegexOption.IGNORE_CASE).containsMatchIn(line)) {
+                    return true
+                }
+                break
+            }
+        }
+        return sawMediaSegment && clean.contains("audio", ignoreCase = true)
+    }
+
+    private fun attachFallbackAudioToExistingGroup(pageUrl: String, audioUrl: String) {
+        var updated: SniffedMediaGroup? = null
+        synchronized(groups) {
+            val target = groups.firstOrNull { basePageKey(it.pageUrl) == basePageKey(pageUrl) } ?: return
+            target.variants.removeAll { it.url.substringBefore('?') == audioUrl.substringBefore('?') || isAudioOnlyPlaylistUrl(it.url) }
+            var changed = false
+            for (idx in target.variants.indices) {
+                val v = target.variants[idx]
+                if (v.isHls && v.audioUrl.isNullOrBlank()) {
+                    target.variants[idx] = v.copy(audioUrl = audioUrl)
+                    changed = true
+                }
+            }
+            if (changed) updated = target
+        }
+        if (updated != null) notifyChanged(updated)
+    }
+
+    private fun parseMasterPlaylist(masterUrl: String, text: String): MasterParseResult {
+        data class RawItem(
+            val baseLabel: String,
+            val height: Int,
+            val bw: Long,
+            val url: String,
+            val audioUrl: String?
+        )
         val lines = text.lines().map { it.trim() }
+
+        // Pass 1: Collect all #EXT-X-MEDIA:TYPE=AUDIO renditions across the entire Master Playlist
+        val audioRenditions = ArrayList<AudioRendition>()
+        for (line in lines) {
+            if (!line.startsWith("#EXT-X-MEDIA:")) continue
+            val attrs = line.removePrefix("#EXT-X-MEDIA:")
+            if (!Regex("TYPE=\"?AUDIO\"?", RegexOption.IGNORE_CASE).containsMatchIn(attrs)) continue
+            val uriAttr = Regex("URI=\"([^\"]+)\"").find(attrs)?.groupValues?.get(1) ?: continue
+            if (uriAttr.isBlank()) continue
+            val groupId = Regex("GROUP-ID=\"([^\"]+)\"").find(attrs)?.groupValues?.get(1).orEmpty()
+            val isDef = Regex("DEFAULT=\"?YES\"?", RegexOption.IGNORE_CASE).containsMatchIn(attrs)
+            val resolvedAudio = resolveUrl(masterUrl, uriAttr)
+            val bwHint = Regex("(\\d{4,7})").find(groupId)?.groupValues?.get(1)?.toLongOrNull()
+                ?: Regex("/(\\d{4,7})/").find(uriAttr)?.groupValues?.get(1)?.toLongOrNull()
+                ?: 0L
+            audioRenditions.add(AudioRendition(groupId, resolvedAudio, isDef, bwHint))
+        }
+
+        val audioByGroup: Map<String, List<AudioRendition>> = audioRenditions
+            .groupBy { it.groupId }
+            .mapValues { (_, list) ->
+                list.sortedWith(compareByDescending<AudioRendition> { it.bitrateHint }.thenByDescending { it.isDefault })
+            }
+        val bestOverallAudioUrl: String? = audioRenditions
+            .maxWithOrNull(compareBy<AudioRendition> { it.bitrateHint }.thenBy { it.isDefault })
+            ?.url
+
+        // Pass 2: Parse #EXT-X-STREAM-INF video variants and pair each with its matching audio rendition
         val rawItems = ArrayList<RawItem>()
         val seenUrlsLocal = HashSet<String>()
         var i = 0
@@ -468,6 +586,8 @@ class HlsSniffer(
                 val w = resMatch?.groupValues?.get(1)?.toIntOrNull() ?: 0
                 val h = resMatch?.groupValues?.get(2)?.toIntOrNull() ?: 0
                 val nameAttr = Regex("NAME=\"([^\"]+)\"").find(attrs)?.groupValues?.get(1)
+                val codecsAttr = Regex("CODECS=\"([^\"]+)\"").find(attrs)?.groupValues?.get(1).orEmpty()
+                val audioGroupAttr = Regex("AUDIO=\"([^\"]+)\"").find(attrs)?.groupValues?.get(1)
 
                 var nextIdx = i + 1
                 while (nextIdx < lines.size && (lines[nextIdx].isEmpty() || lines[nextIdx].startsWith("#"))) {
@@ -475,7 +595,13 @@ class HlsSniffer(
                 }
                 if (nextIdx < lines.size) {
                     val childUrl = resolveUrl(masterUrl, lines[nextIdx])
-                    if (seenUrlsLocal.add(childUrl)) {
+                    val hasVideoCodec = codecsAttr.isBlank() ||
+                        Regex("avc1|hev1|hvc1|vp09|vp8|av01|mp4v", RegexOption.IGNORE_CASE).containsMatchIn(codecsAttr)
+                    val isAudioOnlyStreamInf = (w == 0 && h == 0 && !hasVideoCodec) || isAudioOnlyPlaylistUrl(childUrl)
+
+                    if (isAudioOnlyStreamInf) {
+                        audioRenditions.add(AudioRendition("", childUrl, false, bw))
+                    } else if (seenUrlsLocal.add(childUrl)) {
                         val shortSide = if (w > 0 && h > 0) minOf(w, h) else h
                         val inferredH = inferHeightFromUrl(childUrl)
                         val heightVal = when {
@@ -489,7 +615,12 @@ class HlsSniffer(
                             inferredH > 0 -> "${inferredH}P"
                             else -> "源画质"
                         }
-                        rawItems.add(RawItem(baseLabel, heightVal, bw, childUrl))
+                        val pairedAudio = when {
+                            !audioGroupAttr.isNullOrBlank() -> audioByGroup[audioGroupAttr]?.firstOrNull()?.url ?: bestOverallAudioUrl
+                            bestOverallAudioUrl != null && !Regex("mp4a|ac-3|ec-3|opus", RegexOption.IGNORE_CASE).containsMatchIn(codecsAttr) -> bestOverallAudioUrl
+                            else -> null
+                        }
+                        rawItems.add(RawItem(baseLabel, heightVal, bw, childUrl, pairedAudio))
                     }
                     i = nextIdx
                 }
@@ -502,7 +633,7 @@ class HlsSniffer(
         val labelCounts = sorted.groupingBy { it.baseLabel }.eachCount()
         val labelRank = HashMap<String, Int>()
 
-        return sorted.map { item ->
+        val variants = sorted.map { item ->
             val totalSame = labelCounts[item.baseLabel] ?: 1
             val finalLabel = if (totalSame <= 1) {
                 item.baseLabel
@@ -523,9 +654,14 @@ class HlsSniffer(
                 bandwidth = item.bw,
                 estimatedBytes = 0L,
                 url = item.url,
-                isHls = true
+                isHls = true,
+                audioUrl = item.audioUrl
             )
         }
+        return MasterParseResult(
+            variants = variants,
+            audioUrls = audioRenditions.map { it.url }.distinct()
+        )
     }
 
     private data class MediaPlaylistStats(

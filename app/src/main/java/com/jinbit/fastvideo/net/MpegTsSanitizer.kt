@@ -21,7 +21,11 @@ object MpegTsSanitizer {
         if (data[0] == '#'.code.toByte()) return 0
         if (length >= 8) {
             val box = String(data, 4, 4, Charsets.ISO_8859_1)
-            if (box == "ftyp" || box == "styp" || box == "moof" || box == "mdat") return 0
+            if (box == "ftyp" || box == "styp" || box == "moof" || box == "mdat" ||
+                box == "sidx" || box == "emsg" || box == "moov" || box == "free"
+            ) {
+                return 0
+            }
         }
         val maxScan = minOf(length - TS_PACKET_SIZE * 3, 8192)
         if (maxScan < 1) return 0

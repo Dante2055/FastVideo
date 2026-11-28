@@ -99,7 +99,14 @@ object StreamingMediaSupport {
                 !path.endsWith(".m3u8") &&
                 !path.endsWith(".mpd") &&
                 !path.endsWith(".key") &&
-                !path.endsWith(".mp4")
+                !path.endsWith(".mp4") &&
+                !path.endsWith(".m4s") &&
+                !path.endsWith(".m4a") &&
+                !path.endsWith(".m4v") &&
+                !path.endsWith(".cmfv") &&
+                !path.endsWith(".cmfa") &&
+                !path.endsWith(".aac") &&
+                !path.endsWith(".mp3")
 
             if (shouldInspect) {
                 val buf = ByteArray(8192)

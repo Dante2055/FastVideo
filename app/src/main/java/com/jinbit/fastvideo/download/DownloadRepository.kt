@@ -251,6 +251,7 @@ object DownloadRepository {
                         title = o.optString("title"),
                         resolutionLabel = o.optString("resolutionLabel"),
                         sourceUrl = o.getString("sourceUrl"),
+                        audioUrl = o.optString("audioUrl", "").takeIf { it.isNotBlank() },
                         isHls = o.optBoolean("isHls", true),
                         headers = hdrs,
                         targetPath = tgtPath,
@@ -282,6 +283,7 @@ object DownloadRepository {
                         .put("title", t.title)
                         .put("resolutionLabel", t.resolutionLabel)
                         .put("sourceUrl", t.sourceUrl)
+                        .put("audioUrl", t.audioUrl.orEmpty())
                         .put("isHls", t.isHls)
                         .put("headers", hdrObj)
                         .put("targetPath", t.targetPath)
