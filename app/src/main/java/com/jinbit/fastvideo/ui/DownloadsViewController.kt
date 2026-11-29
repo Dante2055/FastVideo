@@ -18,7 +18,6 @@ import android.widget.LinearLayout
 import android.widget.ProgressBar
 import android.widget.TextView
 import android.widget.Toast
-import androidx.appcompat.app.AlertDialog
 import androidx.recyclerview.widget.LinearLayoutManager
 import androidx.recyclerview.widget.RecyclerView
 import com.jinbit.fastvideo.download.DownloadRepository
@@ -122,23 +121,7 @@ class DownloadsViewController(
     }
 
     private fun showThreadDialog() {
-        val options = intArrayOf(1, 4, 8, 16, 24, 32)
-        val labels = options.map { n ->
-            when (n) {
-                1 -> "1 线程顺序下载（防风控）"
-                24 -> "24 线程并发（推荐）"
-                else -> "$n 线程并发"
-            }
-        }.toTypedArray()
-        val current = DownloadRepository.threadCount.value
-        val checkedIdx = options.indexOf(current).let { if (it >= 0) it else -1 }
-        AlertDialog.Builder(context)
-            .setTitle("设置 M3U8 并发下载线程数")
-            .setSingleChoiceItems(labels, checkedIdx) { dialog, which ->
-                DownloadRepository.setThreadCount(options[which])
-                dialog.dismiss()
-            }
-            .show()
+        BrowserSheets.showThreadPickerPopover(context, anchorView = btnThreads)
     }
 
     private fun formatStorageLine(): String {
@@ -294,17 +277,17 @@ class DownloadsViewController(
             }
 
             btnDelete.setOnClickListener {
-                AlertDialog.Builder(context)
-                    .setTitle("删除下载项")
-                    .setMessage("要同时删除手机存储中的视频文件吗？\n${task.title}")
-                    .setPositiveButton("连文件一起删") { _, _ ->
+                BrowserSheets.showDeleteDownloadTaskPopover(
+                    context = context,
+                    anchorView = btnDelete,
+                    taskTitle = task.title,
+                    onDeleteWithFile = {
                         DownloadService.cancel(context, task.id)
-                    }
-                    .setNeutralButton("仅移除记录") { _, _ ->
+                    },
+                    onRemoveRecordOnly = {
                         DownloadRepository.removeTask(task.id, deleteFile = false)
                     }
-                    .setNegativeButton("取消", null)
-                    .show()
+                )
             }
         }
     }

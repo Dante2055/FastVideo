@@ -52,7 +52,6 @@ import android.widget.ProgressBar
 import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
-import androidx.appcompat.app.AlertDialog
 import androidx.swiperefreshlayout.widget.SwipeRefreshLayout
 import kotlin.math.abs
 import com.jinbit.fastvideo.download.DownloadRepository
@@ -139,6 +138,7 @@ class BrowserViewController(
     private lateinit var btnSniffBulb: TextView
     private lateinit var tvSniffBadge: TextView
     private lateinit var btnTabCount: TextView
+    private lateinit var btnMenu: ImageView
     private lateinit var webProgressBar: ProgressBar
     private lateinit var swipeRefresh: SmartWebSwipeRefreshLayout
     private lateinit var webContainer: FrameLayout
@@ -333,7 +333,7 @@ class BrowserViewController(
             addView(btnTabCount, FrameLayout.LayoutParams(dp(24), dp(24), Gravity.CENTER))
         }
 
-        val btnMenu = toolbarVectorBtn(ToolbarIconKind.MORE_VERT, widthDp = 36, contentDesc = "更多菜单") {
+        btnMenu = toolbarVectorBtn(ToolbarIconKind.MORE_VERT, widthDp = 36, contentDesc = "更多菜单") {
             showBrowserMenu()
         }
 
@@ -602,8 +602,15 @@ class BrowserViewController(
                 isClickable = true
                 isFocusable = true
                 setOnClickListener { loadUrlInActiveTab(item.url) }
-                setOnLongClickListener {
-                    showBookmarkQuickActionDialog(items, idx)
+                setOnLongClickListener { v ->
+                    BrowserSheets.showBookmarkQuickActionsPopover(
+                        context = context,
+                        anchorView = v,
+                        items = items,
+                        idx = idx,
+                        onOpenUrl = { url -> loadUrlInActiveTab(url) },
+                        onBookmarksChanged = { refreshBookmarksGrid() }
+                    )
                     true
                 }
             }
@@ -1480,58 +1487,95 @@ class BrowserViewController(
 
     private fun showTabsDialog() {
         dismissUrlInputAndKeyboard()
-        val items = tabs.mapIndexed { idx, t ->
-            val mark = if (idx == activeTabIndex) "● " else "   "
-            val label = if (t.isHomeVisible) "起始页" else t.currentTitle.ifBlank { t.currentUrl }.take(32)
-            "$mark$label"
-        }.toMutableList()
-        items.add("➕ 新建标签页")
-        if (tabs.size > 1) {
-            items.add("🗑 关闭当前标签页")
-        }
-
-        AlertDialog.Builder(context)
-            .setTitle("标签页 (${tabs.size})")
-            .setItems(items.toTypedArray()) { _, which ->
-                when {
-                    which < tabs.size -> {
-                        if (which != activeTabIndex) {
-                            currentTab()?.let { pauseWebViewMedia(it.webView) }
-                        }
-                        activeTabIndex = which
-                        syncActiveTabUi()
-                    }
-                    which == tabs.size -> {
+        BrowserSheets.showTabsSheet(
+            context = context,
+            anchorView = btnTabCount,
+            entriesProvider = {
+                tabs.mapIndexed { idx, t ->
+                    BrowserSheets.TabUiEntry(
+                        id = t.id,
+                        title = t.currentTitle,
+                        url = t.currentUrl,
+                        isHome = t.isHomeVisible,
+                        isActive = (idx == activeTabIndex),
+                        sniffCount = if (t.isHomeVisible) 0 else t.sniffer.getGroups().size
+                    )
+                }
+            },
+            onSelectTab = { which ->
+                if (which in tabs.indices) {
+                    if (which != activeTabIndex) {
                         currentTab()?.let { pauseWebViewMedia(it.webView) }
-                        createNewTab(initialUrl = null, switchToIt = true)
                     }
-                    else -> {
-                        val removed = tabs.removeAt(activeTabIndex)
-                        removed.connectWatchdog?.let { mainHandler.removeCallbacks(it) }
-                        pauseWebViewMedia(removed.webView)
-                        removed.webView.destroy()
-                        activeTabIndex = activeTabIndex.coerceAtMost(tabs.lastIndex)
-                        syncActiveTabUi()
+                    activeTabIndex = which
+                    syncActiveTabUi()
+                }
+            },
+            onCloseTab = { which ->
+                if (which !in tabs.indices) return@showTabsSheet false
+                if (tabs.size == 1) {
+                    // Reset single tab cleanly back to Start Page
+                    val only = tabs[0]
+                    only.connectWatchdog?.let { mainHandler.removeCallbacks(it) }
+                    only.pendingLoadUrl = ""
+                    only.webView.stopLoading()
+                    pauseWebViewMedia(only.webView)
+                    only.isLoading = false
+                    only.isHomeVisible = true
+                    only.currentUrl = ""
+                    only.currentTitle = "起始页"
+                    only.sniffer.onPageReset("")
+                    webProgressBar.visibility = View.GONE
+                    syncActiveTabUi()
+                    false
+                } else {
+                    val removed = tabs.removeAt(which)
+                    removed.connectWatchdog?.let { mainHandler.removeCallbacks(it) }
+                    pauseWebViewMedia(removed.webView)
+                    removed.webView.destroy()
+                    if (which < activeTabIndex) {
+                        activeTabIndex--
+                    } else if (activeTabIndex >= tabs.size) {
+                        activeTabIndex = tabs.lastIndex
+                    }
+                    syncActiveTabUi()
+                    true
+                }
+            },
+            onCloseOtherTabs = {
+                val keep = currentTab() ?: return@showTabsSheet
+                val iter = tabs.iterator()
+                while (iter.hasNext()) {
+                    val t = iter.next()
+                    if (t.id != keep.id) {
+                        t.connectWatchdog?.let { mainHandler.removeCallbacks(it) }
+                        pauseWebViewMedia(t.webView)
+                        t.webView.destroy()
+                        iter.remove()
                     }
                 }
+                activeTabIndex = 0
+                syncActiveTabUi()
+            },
+            onNewTab = {
+                currentTab()?.let { pauseWebViewMedia(it.webView) }
+                createNewTab(initialUrl = null, switchToIt = true)
             }
-            .show()
+        )
     }
 
     private fun showBrowserMenu() {
         dismissUrlInputAndKeyboard()
         val tab = currentTab()
+        val canBookmark = tab != null && !tab.isHomeVisible && tab.currentUrl.isNotBlank()
         BrowserSheets.showBrowserMenuSheet(
             context = context,
-            bookmarkCount = DownloadRepository.getBookmarks().size,
-            onAddBookmark = {
-                if (tab == null || tab.isHomeVisible || tab.currentUrl.isBlank()) {
-                    Toast.makeText(context, "请先打开一个网页再收藏", Toast.LENGTH_SHORT).show()
-                } else {
-                    showAddBookmarkDialog(tab.currentTitle, tab.currentUrl)
-                }
-            },
-            onManageBookmarks = { showBookmarksListDialog() },
+            anchorView = btnMenu,
+            canBookmarkCurrentPage = canBookmark,
+            currentTitle = tab?.currentTitle.orEmpty(),
+            currentUrl = tab?.currentUrl.orEmpty(),
+            onOpenUrl = { url -> loadUrlInActiveTab(url) },
+            onBookmarksChanged = { refreshBookmarksGrid() },
             onAdBlockToggled = { enabled ->
                 if (tab != null && !tab.isHomeVisible) {
                     tab.webView.reload()
@@ -1548,83 +1592,18 @@ class BrowserViewController(
                 }
                 Toast.makeText(context, "已清除网页缓存", Toast.LENGTH_SHORT).show()
             },
-            onOpenSettings = {
-                BrowserSheets.showSettingsSheet(
-                    context = context,
-                    onAdBlockChanged = { enabled ->
-                        if (tab != null && !tab.isHomeVisible) {
-                            tab.webView.reload()
-                        }
-                    },
-                    onClearWebCacheQuietly = {
-                        for (t in tabs) {
-                            t.webView.clearCache(true)
-                        }
-                    }
-                )
-            }
-        )
-    }
-
-    private fun showBookmarkQuickActionDialog(items: List<BookmarkItem>, idx: Int) {
-        if (idx !in items.indices) return
-        val item = items[idx]
-        val actions = ArrayList<Pair<String, () -> Unit>>()
-        if (idx > 0) {
-            actions.add("置顶到第一位" to {
-                val next = items.toMutableList()
-                val moved = next.removeAt(idx)
-                next.add(0, moved)
-                DownloadRepository.saveBookmarks(next)
-                refreshBookmarksGrid()
-                Toast.makeText(context, "已置顶：${item.title}", Toast.LENGTH_SHORT).show()
-            })
-            actions.add("前移一位" to {
-                val next = items.toMutableList()
-                java.util.Collections.swap(next, idx, idx - 1)
-                DownloadRepository.saveBookmarks(next)
-                refreshBookmarksGrid()
-            })
-        }
-        if (idx < items.lastIndex) {
-            actions.add("后移一位" to {
-                val next = items.toMutableList()
-                java.util.Collections.swap(next, idx, idx + 1)
-                DownloadRepository.saveBookmarks(next)
-                refreshBookmarksGrid()
-            })
-        }
-        actions.add("编辑名称或网址" to {
-            BrowserSheets.showEditBookmarkDialog(context, item) { updated ->
-                val next = items.toMutableList()
-                if (idx in next.indices) {
-                    next[idx] = updated
-                    DownloadRepository.saveBookmarks(next)
-                    refreshBookmarksGrid()
+            onClearWebCacheQuietly = {
+                for (t in tabs) {
+                    t.webView.clearCache(true)
                 }
             }
-        })
-        actions.add("打开拖拽自由排序面板" to {
-            showBookmarksListDialog()
-        })
-        actions.add("删除该书签" to {
-            val next = items.toMutableList().also { it.removeAt(idx) }
-            DownloadRepository.saveBookmarks(next)
-            refreshBookmarksGrid()
-            Toast.makeText(context, "已删除：${item.title}", Toast.LENGTH_SHORT).show()
-        })
-
-        AlertDialog.Builder(context)
-            .setTitle(item.title)
-            .setItems(actions.map { it.first }.toTypedArray()) { _, which ->
-                actions[which].second.invoke()
-            }
-            .show()
+        )
     }
 
     private fun showAddBookmarkDialog(defaultTitle: String, defaultUrl: String) {
         BrowserSheets.showEditBookmarkDialog(
             context = context,
+            anchorView = topBar,
             initial = null,
             dialogTitle = "添加书签",
             defaultTitle = defaultTitle,
@@ -1641,6 +1620,7 @@ class BrowserViewController(
     private fun showBookmarksListDialog() {
         BrowserSheets.showBookmarkManagerSheet(
             context = context,
+            anchorView = topBar,
             onOpenUrl = { url -> loadUrlInActiveTab(url) },
             onBookmarksChanged = { refreshBookmarksGrid() }
         )

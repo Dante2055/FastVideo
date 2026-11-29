@@ -155,6 +155,111 @@ object MpegTsSanitizer {
         return SegmentFirstPts(firstVideoPtsUs, firstAudioPtsUs)
     }
 
+    enum class PayloadVerdict {
+        VALID,
+        FAKE_TEXT_OR_WAF,
+        CORRUPT_BINARY
+    }
+
+    /**
+     * Validates decrypted media segment bytes before persisting or packing into a 64-segment volume.
+     * Catches HTTP-200 HTML/JSON anti-leech pages (`FAKE_TEXT_OR_WAF`) and truncated/corrupt payloads (`CORRUPT_BINARY`).
+     */
+    fun inspectSegmentPayload(
+        data: ByteArray,
+        offset: Int = 0,
+        isFmp4: Boolean = false,
+        isAudioOnly: Boolean = false
+    ): PayloadVerdict {
+        val len = data.size - offset
+        if (len <= 0) return PayloadVerdict.CORRUPT_BINARY
+
+        if (looksLikeTextOrWafPage(data, offset, len)) {
+            return PayloadVerdict.FAKE_TEXT_OR_WAF
+        }
+
+        if (isFmp4) {
+            if (len < 16) return PayloadVerdict.CORRUPT_BINARY
+            return if (hasValidIsoBmffBoxHeader(data, offset, len)) {
+                PayloadVerdict.VALID
+            } else {
+                PayloadVerdict.CORRUPT_BINARY
+            }
+        }
+
+        if (isAudioOnly) {
+            if (len < 16) return PayloadVerdict.CORRUPT_BINARY
+            // Accept MPEG-TS, ID3v2-tagged AAC/MP3, raw ADTS AAC, AC-3, or fMP4 audio
+            if (len >= TS_PACKET_SIZE && data[offset] == SYNC_BYTE &&
+                (len < TS_PACKET_SIZE * 2 || data[offset + TS_PACKET_SIZE] == SYNC_BYTE)
+            ) {
+                return PayloadVerdict.VALID
+            }
+            val b0 = data[offset].toInt() and 0xFF
+            val b1 = data[offset + 1].toInt() and 0xFF
+            val b2 = data[offset + 2].toInt() and 0xFF
+            if (b0 == 'I'.code && b1 == 'D'.code && b2 == '3'.code) return PayloadVerdict.VALID
+            if (b0 == 0xFF && (b1 and 0xF0) == 0xF0) return PayloadVerdict.VALID
+            if (b0 == 0x0B && b1 == 0x77) return PayloadVerdict.VALID
+            if (hasValidIsoBmffBoxHeader(data, offset, len)) return PayloadVerdict.VALID
+            return PayloadVerdict.CORRUPT_BINARY
+        }
+
+        // Standard video / muxed MPEG-TS (also accept self-initializing MP4/fMP4 boxes)
+        if (len >= TS_PACKET_SIZE && data[offset] == SYNC_BYTE) {
+            if (len < TS_PACKET_SIZE * 2 || data[offset + TS_PACKET_SIZE] == SYNC_BYTE) {
+                if (len < TS_PACKET_SIZE * 3 || data[offset + TS_PACKET_SIZE * 2] == SYNC_BYTE) {
+                    return PayloadVerdict.VALID
+                }
+            }
+        }
+        if (len >= 16 && hasValidIsoBmffBoxHeader(data, offset, len)) {
+            return PayloadVerdict.VALID
+        }
+        return PayloadVerdict.CORRUPT_BINARY
+    }
+
+    private fun looksLikeTextOrWafPage(data: ByteArray, offset: Int, len: Int): Boolean {
+        var p = offset
+        val limit = offset + minOf(len, 96)
+        while (p < limit && (data[p] == ' '.code.toByte() || data[p] == '\t'.code.toByte() ||
+                data[p] == '\r'.code.toByte() || data[p] == '\n'.code.toByte() ||
+                (p + 2 < limit && (data[p].toInt() and 0xFF) == 0xEF &&
+                    (data[p + 1].toInt() and 0xFF) == 0xBB && (data[p + 2].toInt() and 0xFF) == 0xBF))
+        ) {
+            if ((data[p].toInt() and 0xFF) == 0xEF) p += 3 else p++
+        }
+        val rem = (offset + len) - p
+        if (rem <= 0) return false
+        val head = String(data, p, minOf(rem, 64), Charsets.ISO_8859_1).lowercase()
+        return head.startsWith("<!doctype") ||
+            head.startsWith("<html") ||
+            head.startsWith("<head") ||
+            head.startsWith("<body") ||
+            head.startsWith("<script") ||
+            head.startsWith("<?xml") ||
+            head.startsWith("<error") ||
+            head.startsWith("{\"error") ||
+            head.startsWith("{\"code") ||
+            head.startsWith("{\"status") ||
+            head.startsWith("{\"msg") ||
+            head.startsWith("access denied") ||
+            head.startsWith("403 forbidden") ||
+            head.startsWith("#extm3u")
+    }
+
+    private fun hasValidIsoBmffBoxHeader(data: ByteArray, offset: Int, len: Int): Boolean {
+        if (len < 8) return false
+        for (i in 4..7) {
+            val c = data[offset + i].toInt() and 0xFF
+            if (c !in 0x20..0x7E) return false
+        }
+        val box = String(data, offset + 4, 4, Charsets.ISO_8859_1)
+        return box == "ftyp" || box == "styp" || box == "moof" || box == "mdat" ||
+            box == "sidx" || box == "emsg" || box == "moov" || box == "free" ||
+            box == "prft" || box == "uuid" || box == "skip"
+    }
+
     private fun parsePts33(b: ByteArray, off: Int): Long {
         val p0 = (b[off].toLong() ushr 1) and 0x07L
         val p1 = b[off + 1].toLong() and 0xFFL

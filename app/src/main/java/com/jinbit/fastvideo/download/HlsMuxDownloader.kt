@@ -28,6 +28,7 @@ import com.jinbit.fastvideo.sniffer.HlsSniffer
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
@@ -39,8 +40,10 @@ import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import okhttp3.Request
 import java.io.BufferedOutputStream
+import java.io.DataOutputStream
 import java.io.EOFException
 import java.io.File
+import java.io.FileDescriptor
 import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.io.RandomAccessFile
@@ -49,6 +52,7 @@ import java.util.TreeSet
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicIntegerArray
 import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
 import javax.crypto.Cipher
@@ -72,6 +76,246 @@ object HlsMuxDownloader {
             .connectTimeout(12, TimeUnit.SECONDS)
             .readTimeout(20, TimeUnit.SECONDS)
             .build()
+    }
+
+    private const val PACK_SIZE = 64
+    private const val PACK_MAGIC = 0x46565031 // "FVP1"
+    private const val PACK_TRAILER_XOR = 0x46565031454E4421L
+
+    private data class PackEntry(
+        val segIdx: Int,
+        val offset: Long,
+        val length: Int
+    )
+
+    private data class PackMeta(
+        val startSegIdx: Int,
+        val entries: List<PackEntry>,
+        val totalPayloadBytes: Long
+    )
+
+    private data class ValidatedSegmentBytes(
+        val rawBytes: ByteArray,
+        val offset: Int,
+        val length: Int
+    )
+
+    private enum class MuxOutcome {
+        OK,
+        CORRUPT_OR_EMPTY,
+        INIT_MUXER_FAILED
+    }
+
+    private fun packFileOf(workDir: File, prefix: String, packIdx: Int): File =
+        File(workDir, String.format("%s_pack_%04d.pack", prefix, packIdx))
+
+    private fun packTmpFileOf(workDir: File, prefix: String, packIdx: Int): File =
+        File(workDir, String.format("%s_pack_%04d.pack.tmp", prefix, packIdx))
+
+    private fun readValidPackMeta(packFile: File, expectedStartIdx: Int, expectedCount: Int): PackMeta? {
+        val headerBytes = 16L + expectedCount * 12L
+        if (!packFile.exists() || packFile.length() < headerBytes + 8L) return null
+        return try {
+            RandomAccessFile(packFile, "r").use { raf ->
+                val fileLen = raf.length()
+                val magic = raf.readInt()
+                val startIdx = raf.readInt()
+                val count = raf.readInt()
+                raf.readInt() // reserved flags
+                if (magic != PACK_MAGIC || startIdx != expectedStartIdx || count != expectedCount) {
+                    return null
+                }
+                val tableBytes = ByteArray(count * 12)
+                raf.readFully(tableBytes)
+                val bb = ByteBuffer.wrap(tableBytes)
+                val entries = ArrayList<PackEntry>(count)
+                var expectedOffset = headerBytes
+                var payloadSum = 0L
+                for (k in 0 until count) {
+                    val off = bb.long
+                    val len = bb.int
+                    if (off != expectedOffset || len <= 0) return null
+                    entries.add(PackEntry(startIdx + k, off, len))
+                    expectedOffset += len.toLong()
+                    payloadSum += len.toLong()
+                }
+                if (fileLen != headerBytes + payloadSum + 8L) return null
+                raf.seek(fileLen - 8L)
+                val trailer = raf.readLong()
+                if (trailer != (payloadSum xor PACK_TRAILER_XOR)) return null
+                PackMeta(startIdx, entries, payloadSum)
+            }
+        } catch (_: Throwable) {
+            null
+        }
+    }
+
+    /**
+     * Crash-safe atomic compaction of [expectedCount] consecutive segment files (`startIdx .. startIdx + expectedCount - 1`)
+     * into a single indexed volume (`<prefix>_pack_XXXX.pack`):
+     * 1. Writes header + contiguous payload + integrity trailer into `.pack.tmp` and fsyncs descriptor;
+     * 2. Atomically renames `.pack.tmp` -> `.pack` and verifies header+trailer;
+     * 3. Only AFTER verification deletes the 64 scattered segment & `.done` files (0 data loss on kill/power-off).
+     */
+    private fun compactBucketIntoPack(
+        workDir: File,
+        prefix: String,
+        segExt: String,
+        packIdx: Int,
+        totalSegs: Int,
+        bucketState: AtomicIntegerArray
+    ): Boolean {
+        if (!bucketState.compareAndSet(packIdx, 0, 1)) {
+            return bucketState.get(packIdx) == 2
+        }
+        val startIdx = packIdx * PACK_SIZE
+        val endIdx = minOf(totalSegs, startIdx + PACK_SIZE)
+        val count = endIdx - startIdx
+        if (count <= 0) {
+            bucketState.set(packIdx, 2)
+            return true
+        }
+        val packFile = packFileOf(workDir, prefix, packIdx)
+        val tmpPack = packTmpFileOf(workDir, prefix, packIdx)
+
+        try {
+            if (readValidPackMeta(packFile, startIdx, count) != null) {
+                deleteScatteredBucketFiles(workDir, prefix, segExt, startIdx, endIdx)
+                bucketState.set(packIdx, 2)
+                return true
+            }
+
+            val segFiles = Array(count) { k ->
+                File(workDir, String.format("%s_%05d.%s", prefix, startIdx + k, segExt))
+            }
+            val lengths = IntArray(count)
+            val offsets = LongArray(count)
+            val headerBytes = 16L + count * 12L
+            var runningOffset = headerBytes
+            for (k in 0 until count) {
+                val sf = segFiles[k]
+                val len = if (sf.exists()) sf.length() else 0L
+                if (len <= 0L || len > Int.MAX_VALUE) {
+                    bucketState.set(packIdx, 0)
+                    return false
+                }
+                offsets[k] = runningOffset
+                lengths[k] = len.toInt()
+                runningOffset += len
+            }
+            val totalPayload = runningOffset - headerBytes
+
+            tmpPack.delete()
+            FileOutputStream(tmpPack).use { fos ->
+                val dos = DataOutputStream(BufferedOutputStream(fos, 256 * 1024))
+                dos.writeInt(PACK_MAGIC)
+                dos.writeInt(startIdx)
+                dos.writeInt(count)
+                dos.writeInt(0)
+                for (k in 0 until count) {
+                    dos.writeLong(offsets[k])
+                    dos.writeInt(lengths[k])
+                }
+                val copyBuf = ByteArray(128 * 1024)
+                for (k in 0 until count) {
+                    var copied = 0
+                    FileInputStream(segFiles[k]).use { ins ->
+                        while (true) {
+                            val r = ins.read(copyBuf)
+                            if (r < 0) break
+                            if (r > 0) {
+                                dos.write(copyBuf, 0, r)
+                                copied += r
+                            }
+                        }
+                    }
+                    if (copied != lengths[k]) {
+                        throw IllegalStateException("合卷长度校验不匹配 ($copied != ${lengths[k]})")
+                    }
+                }
+                dos.writeLong(totalPayload xor PACK_TRAILER_XOR)
+                dos.flush()
+                try { fos.fd.sync() } catch (_: Throwable) {}
+            }
+
+            packFile.delete()
+            if (!tmpPack.renameTo(packFile)) {
+                tmpPack.copyTo(packFile, overwrite = true)
+                tmpPack.delete()
+            }
+
+            if (readValidPackMeta(packFile, startIdx, count) == null) {
+                packFile.delete()
+                bucketState.set(packIdx, 0)
+                return false
+            }
+
+            deleteScatteredBucketFiles(workDir, prefix, segExt, startIdx, endIdx)
+            bucketState.set(packIdx, 2)
+            return true
+        } catch (_: Throwable) {
+            tmpPack.delete()
+            if (bucketState.get(packIdx) == 1) {
+                bucketState.set(packIdx, 0)
+            }
+            return false
+        }
+    }
+
+    private fun deleteScatteredBucketFiles(workDir: File, prefix: String, segExt: String, startIdx: Int, endIdx: Int) {
+        for (i in startIdx until endIdx) {
+            File(workDir, String.format("%s_%05d.%s", prefix, i, segExt)).delete()
+            File(workDir, String.format("%s_%05d.done", prefix, i)).delete()
+            File(workDir, String.format("%s_%05d.tmp", prefix, i)).delete()
+        }
+    }
+
+    private suspend fun fetchValidatedSegmentPayload(
+        spec: HlsSegmentSpec,
+        headers: Map<String, String>,
+        keyCache: ConcurrentHashMap<String, ByteArray>,
+        isFmp4: Boolean,
+        isAudioOnly: Boolean,
+        allowRateLimitThrow: Boolean
+    ): ValidatedSegmentBytes {
+        val retryDelays = longArrayOf(700L, 1500L)
+        var lastErr: Throwable? = null
+        for (attempt in 0..retryDelays.size) {
+            try {
+                var bytes = fetchBytesWithRetry(spec.url, headers, allowRateLimitThrow = allowRateLimitThrow)
+                if (spec.keyUri != null) {
+                    val key = keyCache.getOrPut(spec.keyUri) {
+                        fetchBytesWithRetry(spec.keyUri, headers, allowRateLimitThrow = allowRateLimitThrow)
+                    }
+                    bytes = decryptAes128(bytes, key, spec.keyIv, spec.mediaSequence)
+                }
+                val off = if (isFmp4) 0 else MpegTsSanitizer.findTsStartOffset(bytes)
+                val len = bytes.size - off
+                when (MpegTsSanitizer.inspectSegmentPayload(bytes, off, isFmp4 = isFmp4, isAudioOnly = isAudioOnly)) {
+                    MpegTsSanitizer.PayloadVerdict.VALID -> {
+                        return ValidatedSegmentBytes(bytes, off, len)
+                    }
+                    MpegTsSanitizer.PayloadVerdict.FAKE_TEXT_OR_WAF -> {
+                        throw HttpStatusException(403, 5_000L, "分片返回防盗链伪装页 (#${spec.index})")
+                    }
+                    MpegTsSanitizer.PayloadVerdict.CORRUPT_BINARY -> {
+                        throw IllegalStateException("分片包头校验未通过 (#${spec.index}, ${bytes.size}B)")
+                    }
+                }
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (rle: HttpStatusException) {
+                if (allowRateLimitThrow && (rle.code == 403 || rle.code == 429 || rle.code == 503)) {
+                    throw rle
+                }
+                lastErr = rle
+                if (attempt < retryDelays.size) delay(retryDelays[attempt])
+            } catch (t: Throwable) {
+                lastErr = t
+                if (attempt < retryDelays.size) delay(retryDelays[attempt])
+            }
+        }
+        throw lastErr ?: IllegalStateException("分片 #${spec.index} 下载校验失败")
     }
 
     private data class HlsSegmentSpec(
@@ -390,18 +634,18 @@ object HlsMuxDownloader {
                             }
                             try {
                                 val spec = segs[idx]
-                                var bytes = fetchBytesWithRetry(spec.url, headers, allowRateLimitThrow = true)
-                                if (spec.keyUri != null) {
-                                    val key = keyCache.getOrPut(spec.keyUri) {
-                                        fetchBytesWithRetry(spec.keyUri, headers, allowRateLimitThrow = true)
-                                    }
-                                    bytes = decryptAes128(bytes, key, spec.keyIv, spec.mediaSequence)
-                                }
-                                val payload = if (isFmp4) {
-                                    bytes
+                                val validated = fetchValidatedSegmentPayload(
+                                    spec = spec,
+                                    headers = headers,
+                                    keyCache = keyCache,
+                                    isFmp4 = isFmp4,
+                                    isAudioOnly = (prefix == "aseg"),
+                                    allowRateLimitThrow = true
+                                )
+                                val payload = if (validated.offset == 0 && validated.length == validated.rawBytes.size) {
+                                    validated.rawBytes
                                 } else {
-                                    val off = MpegTsSanitizer.findTsStartOffset(bytes)
-                                    if (off > 0) bytes.copyOfRange(off, bytes.size) else bytes
+                                    validated.rawBytes.copyOfRange(validated.offset, validated.offset + validated.length)
                                 }
                                 coordinator.onSegmentSuccess()
                                 downloadedBytes.addAndGet(payload.size.toLong())
@@ -452,18 +696,48 @@ object HlsMuxDownloader {
                 workers.awaitAll()
                 writer.await()
             } else {
-                // Segment-preserving resumable mode: keeps individual chunks on disk across restarts/403s
+                // 64-segment indexed pack resumable mode: <2% file count + crash-safe atomic compaction + progressive release
+                val packCount = (segs.size + PACK_SIZE - 1) / PACK_SIZE
+                val bucketReady = AtomicIntegerArray(packCount)
+                val bucketState = AtomicIntegerArray(packCount) // 0=open, 1=compacting, 2=packed
                 val missing = ArrayList<Int>(segs.size)
-                for (i in segs.indices) {
-                    val doneMarker = File(workDir, String.format("%s_%05d.done", prefix, i))
-                    val segFile = File(workDir, String.format("%s_%05d.bin", prefix, i))
-                    val len = if (doneMarker.exists() && segFile.exists()) segFile.length() else 0L
-                    if (len > 0L) {
-                        completedSegs.incrementAndGet()
-                        downloadedBytes.addAndGet(len)
+
+                workDir.listFiles()?.forEach { f ->
+                    if (f.name.startsWith("${prefix}_") && f.name.endsWith(".tmp")) f.delete()
+                }
+
+                for (p in 0 until packCount) {
+                    val pStart = p * PACK_SIZE
+                    val pEnd = minOf(segs.size, pStart + PACK_SIZE)
+                    val pExpected = pEnd - pStart
+                    val packFile = packFileOf(workDir, prefix, p)
+                    val meta = readValidPackMeta(packFile, pStart, pExpected)
+                    if (meta != null) {
+                        bucketReady.set(p, pExpected)
+                        bucketState.set(p, 2)
+                        deleteScatteredBucketFiles(workDir, prefix, "bin", pStart, pEnd)
+                        completedSegs.addAndGet(pExpected)
+                        downloadedBytes.addAndGet(meta.totalPayloadBytes)
                     } else {
-                        doneMarker.delete()
-                        missing.add(i)
+                        packFile.delete()
+                        var readyInBucket = 0
+                        for (i in pStart until pEnd) {
+                            val doneMarker = File(workDir, String.format("%s_%05d.done", prefix, i))
+                            val segFile = File(workDir, String.format("%s_%05d.bin", prefix, i))
+                            val len = if (doneMarker.exists() && segFile.exists()) segFile.length() else 0L
+                            if (len > 0L) {
+                                readyInBucket++
+                                completedSegs.incrementAndGet()
+                                downloadedBytes.addAndGet(len)
+                            } else {
+                                doneMarker.delete()
+                                missing.add(i)
+                            }
+                        }
+                        bucketReady.set(p, readyInBucket)
+                        if (readyInBucket == pExpected) {
+                            compactBucketIntoPack(workDir, prefix, "bin", p, segs.size, bucketState)
+                        }
                     }
                 }
                 emitProgress(0L, isMuxing = false)
@@ -493,22 +767,29 @@ object HlsMuxDownloader {
                                     val doneMarker = File(workDir, String.format("%s_%05d.done", prefix, idx))
                                     val segFile = File(workDir, String.format("%s_%05d.bin", prefix, idx))
                                     val tmpFile = File(workDir, String.format("%s_%05d.tmp", prefix, idx))
-                                    var bytes = fetchBytesWithRetry(spec.url, headers, allowRateLimitThrow = true)
-                                    if (spec.keyUri != null) {
-                                        val key = keyCache.getOrPut(spec.keyUri) {
-                                            fetchBytesWithRetry(spec.keyUri, headers, allowRateLimitThrow = true)
-                                        }
-                                        bytes = decryptAes128(bytes, key, spec.keyIv, spec.mediaSequence)
-                                    }
-                                    val off = if (isFmp4) 0 else MpegTsSanitizer.findTsStartOffset(bytes)
-                                    val len = bytes.size - off
-                                    FileOutputStream(tmpFile).use { it.write(bytes, off, len) }
+                                    val validated = fetchValidatedSegmentPayload(
+                                        spec = spec,
+                                        headers = headers,
+                                        keyCache = keyCache,
+                                        isFmp4 = isFmp4,
+                                        isAudioOnly = (prefix == "aseg"),
+                                        allowRateLimitThrow = true
+                                    )
+                                    val len = validated.length
+                                    FileOutputStream(tmpFile).use { it.write(validated.rawBytes, validated.offset, len) }
                                     segFile.delete()
                                     if (!tmpFile.renameTo(segFile)) {
                                         tmpFile.copyTo(segFile, overwrite = true)
                                         tmpFile.delete()
                                     }
                                     doneMarker.writeText("1")
+                                    val p = idx / PACK_SIZE
+                                    val pExpected = minOf(segs.size, (p + 1) * PACK_SIZE) - p * PACK_SIZE
+                                    if (bucketReady.incrementAndGet(p) == pExpected) {
+                                        withContext(NonCancellable) {
+                                            compactBucketIntoPack(workDir, prefix, "bin", p, segs.size, bucketState)
+                                        }
+                                    }
                                     coordinator.onSegmentSuccess()
                                     completedSegs.incrementAndGet()
                                     downloadedBytes.addAndGet(len.toLong())
@@ -541,11 +822,37 @@ object HlsMuxDownloader {
                     if (initBytes != null) {
                         bos.write(initBytes)
                     }
-                    for (i in segs.indices) {
+                    val copyBuf = ByteArray(128 * 1024)
+                    for (p in 0 until packCount) {
                         ensureActive()
-                        val segFile = File(workDir, String.format("%s_%05d.bin", prefix, i))
-                        segFile.inputStream().use { it.copyTo(bos, 128 * 1024) }
-                        segFile.delete()
+                        val pStart = p * PACK_SIZE
+                        val pEnd = minOf(segs.size, pStart + PACK_SIZE)
+                        val pExpected = pEnd - pStart
+                        if (bucketState.get(p) != 2) {
+                            compactBucketIntoPack(workDir, prefix, "bin", p, segs.size, bucketState)
+                        }
+                        val packFile = packFileOf(workDir, prefix, p)
+                        val meta = readValidPackMeta(packFile, pStart, pExpected)
+                        if (meta != null) {
+                            RandomAccessFile(packFile, "r").use { raf ->
+                                raf.seek(meta.entries.first().offset)
+                                var rem = meta.totalPayloadBytes
+                                while (rem > 0L) {
+                                    val r = raf.read(copyBuf, 0, minOf(copyBuf.size.toLong(), rem).toInt())
+                                    if (r <= 0) break
+                                    bos.write(copyBuf, 0, r)
+                                    rem -= r.toLong()
+                                }
+                            }
+                            packFile.delete()
+                        } else {
+                            for (i in pStart until pEnd) {
+                                val segFile = File(workDir, String.format("%s_%05d.bin", prefix, i))
+                                segFile.inputStream().use { it.copyTo(bos, 128 * 1024) }
+                                segFile.delete()
+                                File(workDir, String.format("%s_%05d.done", prefix, i)).delete()
+                            }
+                        }
                     }
                     bos.flush()
                 }
@@ -1060,9 +1367,15 @@ object HlsMuxDownloader {
         }
 
         val totalSegs = segments.size
-        // Keep ALL downloaded segments in workDir across PAUSE / ERROR / URL-REFRESH until final MP4 mux finishes!
+        val packCount = (totalSegs + PACK_SIZE - 1) / PACK_SIZE
+        val bucketReady = AtomicIntegerArray(packCount)
+        val bucketState = AtomicIntegerArray(packCount) // 0=open, 1=compacting, 2=packed
+
         val workDir = taskCacheDir(context, task.id)
         if (!workDir.exists()) workDir.mkdirs()
+        workDir.listFiles()?.forEach { f ->
+            if (f.name.endsWith(".tmp")) f.delete()
+        }
 
         val finalTarget = File(task.targetPath)
         finalTarget.parentFile?.mkdirs()
@@ -1071,20 +1384,42 @@ object HlsMuxDownloader {
         partMp4.delete()
         fallbackTs.delete()
 
-        // Scan already-cached segments on disk (fast stat() only, 0 byte array reads!)
+        // Fast O(packCount) resume scan over 64-segment indexed packs + fallback scan for active/legacy buckets
         val missingIndices = ArrayList<Int>(totalSegs)
         var initialCachedSegs = 0
         var initialCachedBytes = 0L
-        for (i in 0 until totalSegs) {
-            val doneMarker = File(workDir, String.format("seg_%05d.done", i))
-            val segFile = File(workDir, String.format("seg_%05d.ts", i))
-            val len = if (doneMarker.exists() && segFile.exists()) segFile.length() else 0L
-            if (len > 0L) {
-                initialCachedSegs++
-                initialCachedBytes += len
+        for (p in 0 until packCount) {
+            val pStart = p * PACK_SIZE
+            val pEnd = minOf(totalSegs, pStart + PACK_SIZE)
+            val pExpected = pEnd - pStart
+            val packFile = packFileOf(workDir, "seg", p)
+            val meta = readValidPackMeta(packFile, pStart, pExpected)
+            if (meta != null) {
+                bucketReady.set(p, pExpected)
+                bucketState.set(p, 2)
+                deleteScatteredBucketFiles(workDir, "seg", "ts", pStart, pEnd)
+                initialCachedSegs += pExpected
+                initialCachedBytes += meta.totalPayloadBytes
             } else {
-                doneMarker.delete()
-                missingIndices.add(i)
+                packFile.delete()
+                var readyInBucket = 0
+                for (i in pStart until pEnd) {
+                    val doneMarker = File(workDir, String.format("seg_%05d.done", i))
+                    val segFile = File(workDir, String.format("seg_%05d.ts", i))
+                    val len = if (doneMarker.exists() && segFile.exists()) segFile.length() else 0L
+                    if (len > 0L) {
+                        readyInBucket++
+                        initialCachedSegs++
+                        initialCachedBytes += len
+                    } else {
+                        doneMarker.delete()
+                        missingIndices.add(i)
+                    }
+                }
+                bucketReady.set(p, readyInBucket)
+                if (readyInBucket == pExpected) {
+                    compactBucketIntoPack(workDir, "seg", "ts", p, totalSegs, bucketState)
+                }
             }
         }
 
@@ -1154,26 +1489,26 @@ object HlsMuxDownloader {
                                 val segFile = File(workDir, String.format("seg_%05d.ts", idx))
                                 val tmpSegFile = File(workDir, String.format("seg_%05d.tmp", idx))
 
-                                var rawBytes = fetchBytesWithRetry(spec.url, headers, allowRateLimitThrow = true)
-                                if (spec.keyUri != null) {
-                                    val key = keyCache.getOrPut(spec.keyUri) {
-                                        fetchBytesWithRetry(spec.keyUri, headers, allowRateLimitThrow = true)
-                                    }
-                                    rawBytes = decryptAes128(rawBytes, key, spec.keyIv, spec.mediaSequence)
-                                }
+                                val validated = fetchValidatedSegmentPayload(
+                                    spec = spec,
+                                    headers = headers,
+                                    keyCache = keyCache,
+                                    isFmp4 = (initMapBytes != null),
+                                    isAudioOnly = false,
+                                    allowRateLimitThrow = true
+                                )
 
                                 val writtenLen: Int
                                 if (initMapBytes != null) {
                                     FileOutputStream(tmpSegFile).use { fos ->
                                         fos.write(initMapBytes)
-                                        fos.write(rawBytes)
+                                        fos.write(validated.rawBytes, validated.offset, validated.length)
                                     }
-                                    writtenLen = rawBytes.size
+                                    writtenLen = validated.length
                                 } else {
-                                    val tsOffset = MpegTsSanitizer.findTsStartOffset(rawBytes)
-                                    writtenLen = rawBytes.size - tsOffset
+                                    writtenLen = validated.length
                                     FileOutputStream(tmpSegFile).use { fos ->
-                                        fos.write(rawBytes, tsOffset, writtenLen)
+                                        fos.write(validated.rawBytes, validated.offset, writtenLen)
                                     }
                                 }
                                 segFile.delete()
@@ -1182,6 +1517,14 @@ object HlsMuxDownloader {
                                     tmpSegFile.delete()
                                 }
                                 doneMarker.writeText("1")
+
+                                val p = idx / PACK_SIZE
+                                val pExpected = minOf(totalSegs, (p + 1) * PACK_SIZE) - p * PACK_SIZE
+                                if (bucketReady.incrementAndGet(p) == pExpected) {
+                                    withContext(NonCancellable) {
+                                        compactBucketIntoPack(workDir, "seg", "ts", p, totalSegs, bucketState)
+                                    }
+                                }
 
                                 coordinator.onSegmentSuccess()
                                 completedSegs.incrementAndGet()
@@ -1211,13 +1554,10 @@ object HlsMuxDownloader {
                 workers.awaitAll()
             }
 
-            // Phase 2: All segments 0..totalSegs-1 are safely on disk! Remux locally into MP4 at flash speed.
-            activeHint.set("分片已全部就绪，正在合成 MP4...")
+            // Phase 2: All 64-segment packs are ready! Mux pack-by-pack with whole-pack fast path,
+            // per-segment offset fallback + single-segment network rescue, and progressive pack deletion.
+            activeHint.set("分卷已全部就绪，正在按卷高速合成 MP4...")
             emitProgress(0L, isMuxing = true)
-
-            val totalDlBytes = downloadedBytes.get()
-            // Only delete segments progressively during mux if free space is tight (< movieSize + 512MB)
-            val progressiveDeleteDuringMux = workDir.usableSpace < (totalDlBytes + 512L * 1024L * 1024L)
 
             val resultFile = withContext(Dispatchers.IO) {
                 var muxer: MediaMuxer? = null
@@ -1235,93 +1575,357 @@ object HlsMuxDownloader {
                 val sampleBuf = ByteBuffer.allocateDirect(2 * 1024 * 1024)
                 val bufferInfo = MediaCodec.BufferInfo()
                 val ptsScratch = ByteArray(128 * 1024)
+                val copyBuf = ByteArray(128 * 1024)
 
-                try {
-                    for (idx in 0 until totalSegs) {
-                        ensureActive()
-                        val spec = segments[idx]
-                        val segFile = File(workDir, String.format("seg_%05d.ts", idx))
-                        if (!segFile.exists() || segFile.length() <= 0L) {
-                            File(workDir, String.format("seg_%05d.done", idx)).delete()
-                            throw IllegalStateException("分片 #$idx 缓存缺失，请点继续补齐")
+                fun readPtsFromRaf(raf: RandomAccessFile, offset: Long, length: Int): MpegTsSanitizer.SegmentFirstPts {
+                    if (initMapBytes != null) return MpegTsSanitizer.SegmentFirstPts(null, null)
+                    val toRead = minOf(length, ptsScratch.size)
+                    if (toRead <= 0) return MpegTsSanitizer.SegmentFirstPts(null, null)
+                    raf.seek(offset)
+                    var total = 0
+                    while (total < toRead) {
+                        val r = raf.read(ptsScratch, total, toRead - total)
+                        if (r <= 0) break
+                        total += r
+                    }
+                    return MpegTsSanitizer.extractFirstPtsUs(ptsScratch, 0, total)
+                }
+
+                suspend fun rescueAndMuxSingleSegment(
+                    segIdx: Int,
+                    isFirstOverall: Boolean,
+                    skipV: Long,
+                    skipA: Long
+                ): MuxOutcome {
+                    val spec = segments[segIdx]
+                    activeHint.set("分片 #$segIdx 损坏，正在定点重拉补救...")
+                    emitProgress(0L, isMuxing = true)
+                    val rescueFile = File(workDir, "rescue_$segIdx.ts")
+                    return try {
+                        val validated = fetchValidatedSegmentPayload(
+                            spec = spec,
+                            headers = headers,
+                            keyCache = keyCache,
+                            isFmp4 = (initMapBytes != null),
+                            isAudioOnly = false,
+                            allowRateLimitThrow = false
+                        )
+                        FileOutputStream(rescueFile).use { fos ->
+                            if (initMapBytes != null) fos.write(initMapBytes)
+                            fos.write(validated.rawBytes, validated.offset, validated.length)
                         }
-
                         val ptsInfo = if (initMapBytes != null) {
                             MpegTsSanitizer.SegmentFirstPts(null, null)
                         } else {
-                            var readTotal = 0
-                            segFile.inputStream().use { ins ->
-                                while (readTotal < ptsScratch.size) {
-                                    val r = ins.read(ptsScratch, readTotal, ptsScratch.size - readTotal)
-                                    if (r <= 0) break
-                                    readTotal += r
-                                }
-                            }
-                            MpegTsSanitizer.extractFirstPtsUs(ptsScratch, 0, readTotal)
+                            MpegTsSanitizer.extractFirstPtsUs(
+                                validated.rawBytes,
+                                validated.offset,
+                                validated.offset + validated.length
+                            )
                         }
-
-                        val seg = ReadySegment(
-                            file = segFile,
-                            byteLen = segFile.length().toInt(),
+                        muxDataSourceRange(
+                            file = rescueFile,
+                            fd = null,
+                            fdOffset = 0L,
+                            fdLength = 0L,
                             firstVideoPtsUs = ptsInfo.firstVideoPtsUs,
                             firstAudioPtsUs = ptsInfo.firstAudioPtsUs,
-                            spec = spec
+                            expectedDurationUs = spec.durationUs,
+                            forceDiscontinuity = spec.discontinuity,
+                            isFirstSegment = isFirstOverall,
+                            skipUpToVideoPtsUs = skipV,
+                            skipUpToAudioPtsUs = skipA,
+                            partMp4 = partMp4,
+                            getMuxer = { muxer },
+                            setMuxer = { m, vTrack, aTrack ->
+                                muxer = m
+                                muxVideoTrack = vTrack
+                                muxAudioTrack = aTrack
+                                muxerStarted = true
+                            },
+                            muxVideoTrack = { muxVideoTrack },
+                            muxAudioTrack = { muxAudioTrack },
+                            sampleBuf = sampleBuf,
+                            bufferInfo = bufferInfo,
+                            getTimeline = { Triple(originPtsUs, discontinuityOffsetUs, prevSegEndUs) },
+                            setTimeline = { orig, disc, endUs ->
+                                originPtsUs = orig
+                                discontinuityOffsetUs = disc
+                                prevSegEndUs = endUs
+                            },
+                            getLastPts = { lastWrittenVideoPtsUs to lastWrittenAudioPtsUs },
+                            setLastPts = { vPts, aPts ->
+                                lastWrittenVideoPtsUs = vPts
+                                lastWrittenAudioPtsUs = aPts
+                            }
                         )
+                    } catch (_: Throwable) {
+                        MuxOutcome.CORRUPT_OR_EMPTY
+                    } finally {
+                        rescueFile.delete()
+                    }
+                }
 
-                        if (!useFallbackTs) {
-                            val muxOk = muxSingleSegment(
-                                seg = seg,
-                                isFirstSegment = (idx == 0),
-                                partMp4 = partMp4,
-                                getMuxer = { muxer },
-                                setMuxer = { m, vTrack, aTrack ->
-                                    muxer = m
-                                    muxVideoTrack = vTrack
-                                    muxAudioTrack = aTrack
-                                    muxerStarted = true
-                                },
-                                muxVideoTrack = { muxVideoTrack },
-                                muxAudioTrack = { muxAudioTrack },
-                                sampleBuf = sampleBuf,
-                                bufferInfo = bufferInfo,
-                                getTimeline = { Triple(originPtsUs, discontinuityOffsetUs, prevSegEndUs) },
-                                setTimeline = { orig, disc, endUs ->
-                                    originPtsUs = orig
-                                    discontinuityOffsetUs = disc
-                                    prevSegEndUs = endUs
-                                },
-                                getLastPts = { lastWrittenVideoPtsUs to lastWrittenAudioPtsUs },
-                                setLastPts = { vPts, aPts ->
-                                    lastWrittenVideoPtsUs = vPts
-                                    lastWrittenAudioPtsUs = aPts
+                try {
+                    for (p in 0 until packCount) {
+                        ensureActive()
+                        val pStart = p * PACK_SIZE
+                        val pEnd = minOf(totalSegs, pStart + PACK_SIZE)
+                        val pExpected = pEnd - pStart
+                        if (bucketState.get(p) != 2) {
+                            compactBucketIntoPack(workDir, "seg", "ts", p, totalSegs, bucketState)
+                        }
+                        val packFile = packFileOf(workDir, "seg", p)
+                        val meta = readValidPackMeta(packFile, pStart, pExpected)
+
+                        if (meta != null) {
+                            RandomAccessFile(packFile, "r").use { raf ->
+                                if (!useFallbackTs) {
+                                    var packHandledCleanly = false
+                                    var skipVideoUpTo = -1L
+                                    var skipAudioUpTo = -1L
+
+                                    val hasDiscInPack = (pStart until pEnd).any { segments[it].discontinuity }
+                                    val packDurationUs = (pStart until pEnd).sumOf { segments[it].durationUs }
+
+                                    if (!hasDiscInPack && initMapBytes == null && meta.entries.size > 1) {
+                                        val firstPts = readPtsFromRaf(raf, meta.entries.first().offset, meta.entries.first().length)
+                                        val lastPts = readPtsFromRaf(raf, meta.entries.last().offset, meta.entries.last().length)
+                                        val fv = firstPts.firstVideoPtsUs
+                                        val lv = lastPts.firstVideoPtsUs
+                                        val timelineContinuous = if (fv != null && lv != null && lv >= fv) {
+                                            if (originPtsUs == null) {
+                                                true
+                                            } else {
+                                                val rel0 = fv - originPtsUs!! + discontinuityOffsetUs
+                                                rel0 >= prevSegEndUs - 5_000_000L && rel0 <= prevSegEndUs + 60_000_000L
+                                            }
+                                        } else false
+
+                                        if (timelineContinuous) {
+                                            val beforeOriginPts = originPtsUs
+                                            val beforeDiscOffset = discontinuityOffsetUs
+                                            val beforeEndUs = prevSegEndUs
+                                            val fastOutcome = muxDataSourceRange(
+                                                file = null,
+                                                fd = raf.fd,
+                                                fdOffset = meta.entries.first().offset,
+                                                fdLength = meta.totalPayloadBytes,
+                                                firstVideoPtsUs = firstPts.firstVideoPtsUs,
+                                                firstAudioPtsUs = firstPts.firstAudioPtsUs,
+                                                expectedDurationUs = packDurationUs,
+                                                forceDiscontinuity = false,
+                                                isFirstSegment = (p == 0),
+                                                skipUpToVideoPtsUs = -1L,
+                                                skipUpToAudioPtsUs = -1L,
+                                                partMp4 = partMp4,
+                                                getMuxer = { muxer },
+                                                setMuxer = { m, vTrack, aTrack ->
+                                                    muxer = m
+                                                    muxVideoTrack = vTrack
+                                                    muxAudioTrack = aTrack
+                                                    muxerStarted = true
+                                                },
+                                                muxVideoTrack = { muxVideoTrack },
+                                                muxAudioTrack = { muxAudioTrack },
+                                                sampleBuf = sampleBuf,
+                                                bufferInfo = bufferInfo,
+                                                getTimeline = { Triple(originPtsUs, discontinuityOffsetUs, prevSegEndUs) },
+                                                setTimeline = { orig, disc, endUs ->
+                                                    originPtsUs = orig
+                                                    discontinuityOffsetUs = disc
+                                                    prevSegEndUs = endUs
+                                                },
+                                                getLastPts = { lastWrittenVideoPtsUs to lastWrittenAudioPtsUs },
+                                                setLastPts = { vPts, aPts ->
+                                                    lastWrittenVideoPtsUs = vPts
+                                                    lastWrittenAudioPtsUs = aPts
+                                                }
+                                            )
+                                            val minExpectedGainUs = minOf(packDurationUs * 6L / 10L, (packDurationUs - 3_000_000L).coerceAtLeast(0L))
+                                            if (fastOutcome == MuxOutcome.OK && (prevSegEndUs - beforeEndUs) >= minExpectedGainUs) {
+                                                packHandledCleanly = true
+                                            } else {
+                                                skipVideoUpTo = lastWrittenVideoPtsUs
+                                                skipAudioUpTo = lastWrittenAudioPtsUs
+                                                originPtsUs = beforeOriginPts
+                                                discontinuityOffsetUs = beforeDiscOffset
+                                                prevSegEndUs = beforeEndUs
+                                            }
+                                        }
+                                    }
+
+                                    if (!packHandledCleanly) {
+                                        for (entry in meta.entries) {
+                                            ensureActive()
+                                            val idx = entry.segIdx
+                                            val spec = segments[idx]
+                                            val ptsInfo = readPtsFromRaf(raf, entry.offset, entry.length)
+                                            var outcome = muxDataSourceRange(
+                                                file = null,
+                                                fd = raf.fd,
+                                                fdOffset = entry.offset,
+                                                fdLength = entry.length.toLong(),
+                                                firstVideoPtsUs = ptsInfo.firstVideoPtsUs,
+                                                firstAudioPtsUs = ptsInfo.firstAudioPtsUs,
+                                                expectedDurationUs = spec.durationUs,
+                                                forceDiscontinuity = spec.discontinuity,
+                                                isFirstSegment = (idx == 0 && !muxerStarted),
+                                                skipUpToVideoPtsUs = skipVideoUpTo,
+                                                skipUpToAudioPtsUs = skipAudioUpTo,
+                                                partMp4 = partMp4,
+                                                getMuxer = { muxer },
+                                                setMuxer = { m, vTrack, aTrack ->
+                                                    muxer = m
+                                                    muxVideoTrack = vTrack
+                                                    muxAudioTrack = aTrack
+                                                    muxerStarted = true
+                                                },
+                                                muxVideoTrack = { muxVideoTrack },
+                                                muxAudioTrack = { muxAudioTrack },
+                                                sampleBuf = sampleBuf,
+                                                bufferInfo = bufferInfo,
+                                                getTimeline = { Triple(originPtsUs, discontinuityOffsetUs, prevSegEndUs) },
+                                                setTimeline = { orig, disc, endUs ->
+                                                    originPtsUs = orig
+                                                    discontinuityOffsetUs = disc
+                                                    prevSegEndUs = endUs
+                                                },
+                                                getLastPts = { lastWrittenVideoPtsUs to lastWrittenAudioPtsUs },
+                                                setLastPts = { vPts, aPts ->
+                                                    lastWrittenVideoPtsUs = vPts
+                                                    lastWrittenAudioPtsUs = aPts
+                                                }
+                                            )
+
+                                            if (outcome == MuxOutcome.CORRUPT_OR_EMPTY || (outcome == MuxOutcome.INIT_MUXER_FAILED && idx == 0)) {
+                                                outcome = rescueAndMuxSingleSegment(idx, idx == 0 && !muxerStarted, skipVideoUpTo, skipAudioUpTo)
+                                            }
+
+                                            if (outcome == MuxOutcome.INIT_MUXER_FAILED && idx == 0) {
+                                                useFallbackTs = true
+                                                try { muxer?.release() } catch (_: Exception) {}
+                                                muxer = null
+                                                muxerStarted = false
+                                                partMp4.delete()
+                                                fallbackOut = BufferedOutputStream(FileOutputStream(fallbackTs), 256 * 1024)
+                                                break
+                                            } else if (outcome == MuxOutcome.CORRUPT_OR_EMPTY) {
+                                                // Stage-3 fallback: origin server slice itself is empty/broken; bridge timeline smoothly
+                                                prevSegEndUs += spec.durationUs
+                                            }
+                                        }
+                                    }
                                 }
-                            )
-                            if (!muxOk && idx == 0) {
-                                useFallbackTs = true
-                                try { muxer?.release() } catch (_: Exception) {}
-                                muxer = null
-                                muxerStarted = false
-                                partMp4.delete()
-                                fallbackOut = BufferedOutputStream(FileOutputStream(fallbackTs), 256 * 1024)
+
+                                if (useFallbackTs) {
+                                    raf.seek(meta.entries.first().offset)
+                                    var rem = meta.totalPayloadBytes
+                                    while (rem > 0L) {
+                                        val r = raf.read(copyBuf, 0, minOf(copyBuf.size.toLong(), rem).toInt())
+                                        if (r <= 0) break
+                                        fallbackOut!!.write(copyBuf, 0, r)
+                                        rem -= r.toLong()
+                                    }
+                                }
+                            }
+                            // Progressive volume release ("逐卷释放封装"): free this 64-segment pack immediately!
+                            packFile.delete()
+                        } else {
+                            // Fallback if a bucket remained as individual files (e.g. tight space prevented temp pack)
+                            for (idx in pStart until pEnd) {
+                                ensureActive()
+                                val spec = segments[idx]
+                                val segFile = File(workDir, String.format("seg_%05d.ts", idx))
+                                if (!segFile.exists() || segFile.length() <= 0L) {
+                                    File(workDir, String.format("seg_%05d.done", idx)).delete()
+                                    val rescued = rescueAndMuxSingleSegment(idx, idx == 0 && !muxerStarted, -1L, -1L)
+                                    if (rescued == MuxOutcome.CORRUPT_OR_EMPTY && idx > 0) {
+                                        prevSegEndUs += spec.durationUs
+                                        continue
+                                    } else if (rescued != MuxOutcome.OK) {
+                                        throw IllegalStateException("分片 #$idx 缓存缺失，请点继续补齐")
+                                    }
+                                    continue
+                                }
+
+                                if (!useFallbackTs) {
+                                    val ptsInfo = if (initMapBytes != null) {
+                                        MpegTsSanitizer.SegmentFirstPts(null, null)
+                                    } else {
+                                        var readTotal = 0
+                                        segFile.inputStream().use { ins ->
+                                            while (readTotal < ptsScratch.size) {
+                                                val r = ins.read(ptsScratch, readTotal, ptsScratch.size - readTotal)
+                                                if (r <= 0) break
+                                                readTotal += r
+                                            }
+                                        }
+                                        MpegTsSanitizer.extractFirstPtsUs(ptsScratch, 0, readTotal)
+                                    }
+                                    var outcome = muxDataSourceRange(
+                                        file = segFile,
+                                        fd = null,
+                                        fdOffset = 0L,
+                                        fdLength = 0L,
+                                        firstVideoPtsUs = ptsInfo.firstVideoPtsUs,
+                                        firstAudioPtsUs = ptsInfo.firstAudioPtsUs,
+                                        expectedDurationUs = spec.durationUs,
+                                        forceDiscontinuity = spec.discontinuity,
+                                        isFirstSegment = (idx == 0 && !muxerStarted),
+                                        skipUpToVideoPtsUs = -1L,
+                                        skipUpToAudioPtsUs = -1L,
+                                        partMp4 = partMp4,
+                                        getMuxer = { muxer },
+                                        setMuxer = { m, vTrack, aTrack ->
+                                            muxer = m
+                                            muxVideoTrack = vTrack
+                                            muxAudioTrack = aTrack
+                                            muxerStarted = true
+                                        },
+                                        muxVideoTrack = { muxVideoTrack },
+                                        muxAudioTrack = { muxAudioTrack },
+                                        sampleBuf = sampleBuf,
+                                        bufferInfo = bufferInfo,
+                                        getTimeline = { Triple(originPtsUs, discontinuityOffsetUs, prevSegEndUs) },
+                                        setTimeline = { orig, disc, endUs ->
+                                            originPtsUs = orig
+                                            discontinuityOffsetUs = disc
+                                            prevSegEndUs = endUs
+                                        },
+                                        getLastPts = { lastWrittenVideoPtsUs to lastWrittenAudioPtsUs },
+                                        setLastPts = { vPts, aPts ->
+                                            lastWrittenVideoPtsUs = vPts
+                                            lastWrittenAudioPtsUs = aPts
+                                        }
+                                    )
+                                    if (outcome != MuxOutcome.OK) {
+                                        outcome = rescueAndMuxSingleSegment(idx, idx == 0 && !muxerStarted, -1L, -1L)
+                                    }
+                                    if (outcome == MuxOutcome.INIT_MUXER_FAILED && idx == 0) {
+                                        useFallbackTs = true
+                                        try { muxer?.release() } catch (_: Exception) {}
+                                        muxer = null
+                                        muxerStarted = false
+                                        partMp4.delete()
+                                        fallbackOut = BufferedOutputStream(FileOutputStream(fallbackTs), 256 * 1024)
+                                    } else if (outcome == MuxOutcome.CORRUPT_OR_EMPTY) {
+                                        prevSegEndUs += spec.durationUs
+                                    }
+                                }
+                                if (useFallbackTs) {
+                                    segFile.inputStream().use { input ->
+                                        input.copyTo(fallbackOut!!, 128 * 1024)
+                                    }
+                                }
+                                segFile.delete()
+                                File(workDir, String.format("seg_%05d.done", idx)).delete()
                             }
                         }
 
-                        if (useFallbackTs) {
-                            segFile.inputStream().use { input ->
-                                input.copyTo(fallbackOut!!, 128 * 1024)
-                            }
-                        }
-
-                        if (progressiveDeleteDuringMux) {
-                            segFile.delete()
-                            File(workDir, String.format("seg_%05d.done", idx)).delete()
-                        }
-
-                        if (idx % 25 == 0 || idx == totalSegs - 1) {
-                            val muxPct = ((idx + 1) * 100) / totalSegs
-                            activeHint.set("正在高速封装 MP4 ($muxPct%)...")
-                            emitProgress(0L, isMuxing = true)
-                        }
+                        val muxPct = ((pEnd) * 100) / totalSegs
+                        activeHint.set("正在按卷高速封装 MP4 ($muxPct%)...")
+                        emitProgress(0L, isMuxing = true)
                     }
 
                     val out = if (useFallbackTs) {
@@ -1462,29 +2066,33 @@ object HlsMuxDownloader {
                         try {
                             val spec = segments[idx]
                             val segFile = File(workDir, String.format("seg_%05d.ts", idx))
-                            var rawBytes = fetchBytesWithRetry(spec.url, headers, allowRateLimitThrow = true)
-                            if (spec.keyUri != null) {
-                                val key = keyCache.getOrPut(spec.keyUri) {
-                                    fetchBytesWithRetry(spec.keyUri, headers, allowRateLimitThrow = true)
-                                }
-                                rawBytes = decryptAes128(rawBytes, key, spec.keyIv, spec.mediaSequence)
-                            }
+                            val validated = fetchValidatedSegmentPayload(
+                                spec = spec,
+                                headers = headers,
+                                keyCache = keyCache,
+                                isFmp4 = (initMapBytes != null),
+                                isAudioOnly = false,
+                                allowRateLimitThrow = true
+                            )
 
                             val writtenLen: Int
                             val ptsInfo: MpegTsSanitizer.SegmentFirstPts
                             if (initMapBytes != null) {
                                 FileOutputStream(segFile).use { fos ->
                                     fos.write(initMapBytes)
-                                    fos.write(rawBytes)
+                                    fos.write(validated.rawBytes, validated.offset, validated.length)
                                 }
-                                writtenLen = rawBytes.size
+                                writtenLen = validated.length
                                 ptsInfo = MpegTsSanitizer.SegmentFirstPts(null, null)
                             } else {
-                                val tsOffset = MpegTsSanitizer.findTsStartOffset(rawBytes)
-                                writtenLen = rawBytes.size - tsOffset
-                                ptsInfo = MpegTsSanitizer.extractFirstPtsUs(rawBytes, tsOffset, rawBytes.size)
+                                writtenLen = validated.length
+                                ptsInfo = MpegTsSanitizer.extractFirstPtsUs(
+                                    validated.rawBytes,
+                                    validated.offset,
+                                    validated.offset + validated.length
+                                )
                                 FileOutputStream(segFile).use { fos ->
-                                    fos.write(rawBytes, tsOffset, writtenLen)
+                                    fos.write(validated.rawBytes, validated.offset, writtenLen)
                                 }
                             }
 
@@ -1663,9 +2271,70 @@ object HlsMuxDownloader {
         getLastPts: () -> Pair<Long, Long>,
         setLastPts: (Long, Long) -> Unit
     ): Boolean {
+        val outcome = muxDataSourceRange(
+            file = seg.file,
+            fd = null,
+            fdOffset = 0L,
+            fdLength = 0L,
+            firstVideoPtsUs = seg.firstVideoPtsUs,
+            firstAudioPtsUs = seg.firstAudioPtsUs,
+            expectedDurationUs = seg.spec.durationUs,
+            forceDiscontinuity = seg.spec.discontinuity,
+            isFirstSegment = isFirstSegment,
+            skipUpToVideoPtsUs = -1L,
+            skipUpToAudioPtsUs = -1L,
+            partMp4 = partMp4,
+            getMuxer = getMuxer,
+            setMuxer = setMuxer,
+            muxVideoTrack = muxVideoTrack,
+            muxAudioTrack = muxAudioTrack,
+            sampleBuf = sampleBuf,
+            bufferInfo = bufferInfo,
+            getTimeline = getTimeline,
+            setTimeline = setTimeline,
+            getLastPts = getLastPts,
+            setLastPts = setLastPts
+        )
+        return outcome != MuxOutcome.INIT_MUXER_FAILED
+    }
+
+    private fun muxDataSourceRange(
+        file: File?,
+        fd: FileDescriptor?,
+        fdOffset: Long,
+        fdLength: Long,
+        firstVideoPtsUs: Long?,
+        firstAudioPtsUs: Long?,
+        expectedDurationUs: Long,
+        forceDiscontinuity: Boolean,
+        isFirstSegment: Boolean,
+        skipUpToVideoPtsUs: Long,
+        skipUpToAudioPtsUs: Long,
+        partMp4: File,
+        getMuxer: () -> MediaMuxer?,
+        setMuxer: (MediaMuxer, Int, Int) -> Unit,
+        muxVideoTrack: () -> Int,
+        muxAudioTrack: () -> Int,
+        sampleBuf: ByteBuffer,
+        bufferInfo: MediaCodec.BufferInfo,
+        getTimeline: () -> Triple<Long?, Long, Long>,
+        setTimeline: (Long?, Long, Long) -> Unit,
+        getLastPts: () -> Pair<Long, Long>,
+        setLastPts: (Long, Long) -> Unit
+    ): MuxOutcome {
         val extractor = MediaExtractor()
+        var (originPts, discOffset, prevEndUs) = getTimeline()
+        var (lastVPts, lastAPts) = getLastPts()
+        var segMaxEndUs = prevEndUs
         try {
-            extractor.setDataSource(seg.file.absolutePath)
+            if (fd != null) {
+                extractor.setDataSource(fd, fdOffset, fdLength)
+            } else if (file != null) {
+                extractor.setDataSource(file.absolutePath)
+            } else {
+                return MuxOutcome.CORRUPT_OR_EMPTY
+            }
+
             var extVideoTrack = -1
             var extAudioTrack = -1
             var videoFormat: MediaFormat? = null
@@ -1684,12 +2353,12 @@ object HlsMuxDownloader {
             }
 
             if (extVideoTrack == -1 && extAudioTrack == -1) {
-                return !isFirstSegment
+                return if (isFirstSegment) MuxOutcome.INIT_MUXER_FAILED else MuxOutcome.CORRUPT_OR_EMPTY
             }
 
             var muxer = getMuxer()
             if (muxer == null) {
-                if (videoFormat == null) return false
+                if (videoFormat == null) return MuxOutcome.INIT_MUXER_FAILED
                 populateMissingVideoCsd(extractor, extVideoTrack, videoFormat, sampleBuf)
                 val m = MediaMuxer(partMp4.absolutePath, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
                 val mv = m.addTrack(videoFormat)
@@ -1704,17 +2373,14 @@ object HlsMuxDownloader {
             val mvTrack = muxVideoTrack()
             val maTrack = muxAudioTrack()
 
-            var (originPts, discOffset, prevEndUs) = getTimeline()
-            var (lastVPts, lastAPts) = getLastPts()
-
-            val rawFirstPts = seg.firstVideoPtsUs ?: seg.firstAudioPtsUs
+            val rawFirstPts = firstVideoPtsUs ?: firstAudioPtsUs
             val segBaseUs: Long
             if (rawFirstPts != null) {
                 if (originPts == null) {
                     originPts = rawFirstPts
                 }
                 var rel = rawFirstPts - originPts + discOffset
-                if (seg.spec.discontinuity || rel < prevEndUs - 5_000_000L || rel > prevEndUs + 60_000_000L) {
+                if (forceDiscontinuity || rel < prevEndUs - 5_000_000L || rel > prevEndUs + 60_000_000L) {
                     discOffset = prevEndUs - (rawFirstPts - originPts)
                     rel = prevEndUs
                 }
@@ -1723,14 +2389,14 @@ object HlsMuxDownloader {
                 segBaseUs = prevEndUs
             }
 
-            val videoBaseUs = if (seg.firstVideoPtsUs != null && rawFirstPts != null) {
-                segBaseUs + (seg.firstVideoPtsUs - rawFirstPts).coerceIn(-500_000L, 500_000L)
+            val videoBaseUs = if (firstVideoPtsUs != null && rawFirstPts != null) {
+                segBaseUs + (firstVideoPtsUs - rawFirstPts).coerceIn(-500_000L, 500_000L)
             } else segBaseUs
-            val audioBaseUs = if (seg.firstAudioPtsUs != null && rawFirstPts != null) {
-                segBaseUs + (seg.firstAudioPtsUs - rawFirstPts).coerceIn(-500_000L, 500_000L)
+            val audioBaseUs = if (firstAudioPtsUs != null && rawFirstPts != null) {
+                segBaseUs + (firstAudioPtsUs - rawFirstPts).coerceIn(-500_000L, 500_000L)
             } else segBaseUs
 
-            var segMaxEndUs = prevEndUs
+            var decodedSampleCount = 0
 
             if (extVideoTrack >= 0 && mvTrack >= 0) {
                 extractor.selectTrack(extVideoTrack)
@@ -1739,11 +2405,16 @@ object HlsMuxDownloader {
                     sampleBuf.clear()
                     val size = extractor.readSampleData(sampleBuf, 0)
                     if (size < 0) break
+                    decodedSampleCount++
                     val rawSampleUs = extractor.sampleTime.coerceAtLeast(0L)
                     if (extFirstSampleUs == null) extFirstSampleUs = rawSampleUs
                     var ptsUs = videoBaseUs + (rawSampleUs - extFirstSampleUs)
+                    if (skipUpToVideoPtsUs >= 0L && ptsUs <= skipUpToVideoPtsUs + 5_000L) {
+                        if (ptsUs > segMaxEndUs) segMaxEndUs = ptsUs
+                        extractor.advance()
+                        continue
+                    }
                     if (ptsUs <= lastVPts) ptsUs = lastVPts + 1000L
-                    lastVPts = ptsUs
                     if (ptsUs > segMaxEndUs) segMaxEndUs = ptsUs
 
                     bufferInfo.offset = 0
@@ -1751,6 +2422,7 @@ object HlsMuxDownloader {
                     bufferInfo.presentationTimeUs = ptsUs
                     bufferInfo.flags = mapExtractorFlags(extractor.sampleFlags)
                     muxer.writeSampleData(mvTrack, sampleBuf, bufferInfo)
+                    lastVPts = ptsUs
                     extractor.advance()
                 }
                 extractor.unselectTrack(extVideoTrack)
@@ -1763,11 +2435,16 @@ object HlsMuxDownloader {
                     sampleBuf.clear()
                     val size = extractor.readSampleData(sampleBuf, 0)
                     if (size < 0) break
+                    decodedSampleCount++
                     val rawSampleUs = extractor.sampleTime.coerceAtLeast(0L)
                     if (extFirstSampleUs == null) extFirstSampleUs = rawSampleUs
                     var ptsUs = audioBaseUs + (rawSampleUs - extFirstSampleUs)
+                    if (skipUpToAudioPtsUs >= 0L && ptsUs <= skipUpToAudioPtsUs + 5_000L) {
+                        if (ptsUs > segMaxEndUs) segMaxEndUs = ptsUs
+                        extractor.advance()
+                        continue
+                    }
                     if (ptsUs <= lastAPts) ptsUs = lastAPts + 1000L
-                    lastAPts = ptsUs
                     if (ptsUs > segMaxEndUs) segMaxEndUs = ptsUs
 
                     bufferInfo.offset = 0
@@ -1775,18 +2452,27 @@ object HlsMuxDownloader {
                     bufferInfo.presentationTimeUs = ptsUs
                     bufferInfo.flags = mapExtractorFlags(extractor.sampleFlags)
                     muxer.writeSampleData(maTrack, sampleBuf, bufferInfo)
+                    lastAPts = ptsUs
                     extractor.advance()
                 }
                 extractor.unselectTrack(extAudioTrack)
             }
 
-            val nextEndUs = maxOf(segMaxEndUs + 33_333L, segBaseUs + seg.spec.durationUs)
+            if (decodedSampleCount <= 0) {
+                return if (isFirstSegment && getMuxer() == null) MuxOutcome.INIT_MUXER_FAILED else MuxOutcome.CORRUPT_OR_EMPTY
+            }
+
+            val nextEndUs = maxOf(segMaxEndUs + 33_333L, segBaseUs + expectedDurationUs)
             setTimeline(originPts, discOffset, nextEndUs)
             setLastPts(lastVPts, lastAPts)
-            return true
+            return MuxOutcome.OK
         } catch (_: Throwable) {
-            if (isFirstSegment) return false
-            return true
+            setLastPts(lastVPts, lastAPts)
+            if (originPts != null) {
+                setTimeline(originPts, discOffset, maxOf(prevEndUs, segMaxEndUs))
+            }
+            if (isFirstSegment && getMuxer() == null) return MuxOutcome.INIT_MUXER_FAILED
+            return MuxOutcome.CORRUPT_OR_EMPTY
         } finally {
             try { extractor.release() } catch (_: Exception) {}
         }
@@ -2149,7 +2835,15 @@ object HlsMuxDownloader {
                         val retryMs = retrySec?.coerceIn(1L, 30L)?.times(1000L)
                         throw HttpStatusException(resp.code, retryMs, "HTTP ${resp.code} (${url.takeLast(32)})")
                     }
-                    return resp.body?.bytes() ?: throw IllegalStateException("空分片数据")
+                    val contentEnc = resp.header("Content-Encoding")?.lowercase().orEmpty()
+                    val declaredLen = if (contentEnc.isEmpty() || contentEnc == "identity") {
+                        resp.body?.contentLength() ?: -1L
+                    } else -1L
+                    val bytes = resp.body?.bytes() ?: throw IllegalStateException("空分片数据")
+                    if (declaredLen > 0L && bytes.size.toLong() != declaredLen) {
+                        throw IllegalStateException("分片传输截断 (${bytes.size}/$declaredLen)")
+                    }
+                    return bytes
                 }
             } catch (ce: CancellationException) {
                 throw ce

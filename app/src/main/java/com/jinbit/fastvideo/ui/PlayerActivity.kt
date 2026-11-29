@@ -135,7 +135,9 @@ class PlayerActivity : AppCompatActivity() {
     private lateinit var playlistScrim: FrameLayout
     private lateinit var playlistPanel: LinearLayout
     private lateinit var tvPlaylistHeaderTitle: TextView
-    private lateinit var btnLoopModeToggle: TextView
+    private lateinit var btnLoopModeToggle: LinearLayout
+    private lateinit var ivLoopModeIcon: ImageView
+    private lateinit var tvLoopModeLabel: TextView
     private val sortTabViews = ArrayList<TextView>(3)
     private lateinit var playlistRv: RecyclerView
     private val playlistAdapter = PlaylistAdapter()
@@ -1032,7 +1034,7 @@ class PlayerActivity : AppCompatActivity() {
                             exo.playWhenReady = true
                             exo.play()
                             val spdNote = if (normalSpeed > 1.01f) " · ${normalSpeed.toInt()}x" else ""
-                            flashHud("↻ 单循环重播$spdNote")
+                            flashHud("单循环重播$spdNote")
                             return
                         }
                         PlayLoopMode.LIST_LOOP, PlayLoopMode.SHUFFLE_LOOP -> {
@@ -1303,10 +1305,24 @@ class PlayerActivity : AppCompatActivity() {
             maxLines = 1
             ellipsize = TextUtils.TruncateAt.END
         }
-        btnLoopModeToggle = TextView(this).apply {
+        ivLoopModeIcon = ImageView(this).apply {
+            scaleType = ImageView.ScaleType.FIT_CENTER
+        }
+        tvLoopModeLabel = TextView(this).apply {
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
             typeface = Typeface.DEFAULT_BOLD
-            setPadding(dp(10), dp(4), dp(10), dp(4))
+            includeFontPadding = false
+        }
+        btnLoopModeToggle = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(10), dp(5), dp(10), dp(5))
+            isClickable = true
+            isFocusable = true
+            addView(ivLoopModeIcon, LinearLayout.LayoutParams(dp(15), dp(15)).apply {
+                rightMargin = dp(5)
+            })
+            addView(tvLoopModeLabel, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT))
             setOnClickListener {
                 // Cycle cleanly: 列表循环 -> 随机循环 -> 单循环 -> 列表循环
                 playLoopMode = when (playLoopMode) {
@@ -1400,22 +1416,134 @@ class PlayerActivity : AppCompatActivity() {
 
     private fun syncLoopModeChipUi() {
         if (!::btnLoopModeToggle.isInitialized) return
-        when (playLoopMode) {
-            PlayLoopMode.LIST_LOOP -> {
-                btnLoopModeToggle.text = "⇄ 列表循环"
-                btnLoopModeToggle.setTextColor(Color.parseColor("#22E58A"))
-                btnLoopModeToggle.background = roundedStrokeBg("#2618B368", "#18B368", 12f, dp(1))
+        val (textHex, fillHex, strokeHex) = when (playLoopMode) {
+            PlayLoopMode.LIST_LOOP -> Triple("#22E58A", "#2618B368", "#18B368")
+            PlayLoopMode.SHUFFLE_LOOP -> Triple("#5EB8FF", "#262A7DE1", "#3D94FF")
+            PlayLoopMode.SINGLE_LOOP -> Triple("#FFB547", "#26E08A1E", "#FFB547")
+        }
+        val tint = Color.parseColor(textHex)
+        ivLoopModeIcon.setImageDrawable(createLoopModeDrawable(playLoopMode, tint))
+        tvLoopModeLabel.text = playLoopMode.label
+        tvLoopModeLabel.setTextColor(tint)
+        btnLoopModeToggle.background = roundedStrokeBg(fillHex, strokeHex, 14f, dp(1))
+    }
+
+    private fun createLoopModeDrawable(mode: PlayLoopMode, color: Int): Drawable {
+        return object : Drawable() {
+            private val stroke = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                style = Paint.Style.STROKE
+                strokeWidth = dpF(1.65f)
+                strokeCap = Paint.Cap.ROUND
+                strokeJoin = Paint.Join.ROUND
+                this.color = color
             }
-            PlayLoopMode.SHUFFLE_LOOP -> {
-                btnLoopModeToggle.text = "⤮ 随机循环"
-                btnLoopModeToggle.setTextColor(Color.parseColor("#5EB8FF"))
-                btnLoopModeToggle.background = roundedStrokeBg("#262A7DE1", "#3D94FF", 12f, dp(1))
+            private val fill = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                style = Paint.Style.FILL
+                pathEffect = CornerPathEffect(dpF(0.45f))
+                this.color = color
             }
-            PlayLoopMode.SINGLE_LOOP -> {
-                btnLoopModeToggle.text = "↻ 单循环"
-                btnLoopModeToggle.setTextColor(Color.parseColor("#FFB547"))
-                btnLoopModeToggle.background = roundedStrokeBg("#26E08A1E", "#FFB547", 12f, dp(1))
+            private val path = Path()
+            private val arcRect = RectF()
+
+            override fun getIntrinsicWidth(): Int = dp(16)
+            override fun getIntrinsicHeight(): Int = dp(16)
+
+            private fun drawRightHead(canvas: Canvas, tipX: Float, tipY: Float) {
+                path.reset()
+                path.moveTo(tipX, tipY)
+                path.lineTo(tipX - dpF(2.75f), tipY - dpF(2.15f))
+                path.lineTo(tipX - dpF(2.75f), tipY + dpF(2.15f))
+                path.close()
+                canvas.drawPath(path, fill)
             }
+
+            private fun drawLeftHead(canvas: Canvas, tipX: Float, tipY: Float) {
+                path.reset()
+                path.moveTo(tipX, tipY)
+                path.lineTo(tipX + dpF(2.75f), tipY - dpF(2.15f))
+                path.lineTo(tipX + dpF(2.75f), tipY + dpF(2.15f))
+                path.close()
+                canvas.drawPath(path, fill)
+            }
+
+            override fun draw(canvas: Canvas) {
+                val cx = bounds.exactCenterX()
+                val cy = bounds.exactCenterY()
+                when (mode) {
+                    PlayLoopMode.LIST_LOOP -> {
+                        path.reset()
+                        path.moveTo(cx - dpF(5.2f), cy - dpF(0.3f))
+                        path.quadTo(cx - dpF(5.1f), cy - dpF(2.8f), cx - dpF(2.8f), cy - dpF(2.8f))
+                        path.lineTo(cx + dpF(3.2f), cy - dpF(2.8f))
+                        canvas.drawPath(path, stroke)
+                        drawRightHead(canvas, cx + dpF(5.5f), cy - dpF(2.8f))
+
+                        path.reset()
+                        path.moveTo(cx + dpF(5.2f), cy + dpF(0.3f))
+                        path.quadTo(cx + dpF(5.1f), cy + dpF(2.8f), cx + dpF(2.8f), cy + dpF(2.8f))
+                        path.lineTo(cx - dpF(3.2f), cy + dpF(2.8f))
+                        canvas.drawPath(path, stroke)
+                        drawLeftHead(canvas, cx - dpF(5.5f), cy + dpF(2.8f))
+                    }
+
+                    PlayLoopMode.SINGLE_LOOP -> {
+                        val r = dpF(4.45f)
+                        arcRect.set(cx - r, cy - r, cx + r, cy + r)
+                        canvas.drawArc(arcRect, 42f, 270f, false, stroke)
+
+                        val endRad = Math.toRadians(-48.0)
+                        val bx = cx + (r * Math.cos(endRad)).toFloat()
+                        val by = cy + (r * Math.sin(endRad)).toFloat()
+                        val tx = (-Math.sin(endRad)).toFloat()
+                        val ty = Math.cos(endRad).toFloat()
+                        val nx = Math.cos(endRad).toFloat()
+                        val ny = Math.sin(endRad).toFloat()
+
+                        path.reset()
+                        path.moveTo(bx + dpF(2.55f) * tx, by + dpF(2.55f) * ty)
+                        path.lineTo(bx - dpF(0.6f) * tx + dpF(2.35f) * nx, by - dpF(0.6f) * ty + dpF(2.35f) * ny)
+                        path.lineTo(bx - dpF(0.6f) * tx - dpF(2.35f) * nx, by - dpF(0.6f) * ty - dpF(2.35f) * ny)
+                        path.close()
+                        canvas.drawPath(path, fill)
+                    }
+
+                    PlayLoopMode.SHUFFLE_LOOP -> {
+                        path.reset()
+                        path.moveTo(cx - dpF(5.4f), cy - dpF(3.0f))
+                        path.lineTo(cx - dpF(2.4f), cy - dpF(3.0f))
+                        path.lineTo(cx + dpF(1.8f), cy + dpF(3.0f))
+                        path.lineTo(cx + dpF(3.4f), cy + dpF(3.0f))
+                        canvas.drawPath(path, stroke)
+                        drawRightHead(canvas, cx + dpF(5.6f), cy + dpF(3.0f))
+
+                        path.reset()
+                        path.moveTo(cx - dpF(5.4f), cy + dpF(3.0f))
+                        path.lineTo(cx - dpF(2.4f), cy + dpF(3.0f))
+                        path.lineTo(cx - dpF(1.05f), cy + dpF(1.1f))
+                        canvas.drawPath(path, stroke)
+
+                        path.reset()
+                        path.moveTo(cx + dpF(0.75f), cy - dpF(1.5f))
+                        path.lineTo(cx + dpF(1.8f), cy - dpF(3.0f))
+                        path.lineTo(cx + dpF(3.4f), cy - dpF(3.0f))
+                        canvas.drawPath(path, stroke)
+                        drawRightHead(canvas, cx + dpF(5.6f), cy - dpF(3.0f))
+                    }
+                }
+            }
+
+            override fun setAlpha(alpha: Int) {
+                stroke.alpha = alpha
+                fill.alpha = alpha
+            }
+
+            override fun setColorFilter(colorFilter: ColorFilter?) {
+                stroke.colorFilter = colorFilter
+                fill.colorFilter = colorFilter
+            }
+
+            @Deprecated("Deprecated in Java")
+            override fun getOpacity(): Int = PixelFormat.TRANSLUCENT
         }
     }
 
@@ -1584,7 +1712,7 @@ class PlayerActivity : AppCompatActivity() {
             }
             if (found != null) {
                 navHistoryCursor++
-                switchToLocalVideo(found, prefixTag = "⤮ 下一部", recordHistory = false)
+                switchToLocalVideo(found, prefixTag = "随机下一部", recordHistory = false)
                 return
             }
         }
@@ -1609,7 +1737,7 @@ class PlayerActivity : AppCompatActivity() {
                 }.ifEmpty { playlistItems }
             }
             nextItem = pool.random()
-            tag = if (manual) "⤮ 随机下一部" else "⤮ 随机连播"
+            tag = if (manual) "随机下一部" else "随机连播"
         } else {
             val nextIdx = if (curIdx >= 0) (curIdx + 1) % playlistItems.size else 0
             nextItem = playlistItems[nextIdx]

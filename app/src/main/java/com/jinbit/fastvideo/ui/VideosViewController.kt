@@ -25,7 +25,6 @@ import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.TextView
 import android.widget.Toast
-import androidx.appcompat.app.AlertDialog
 import androidx.recyclerview.widget.LinearLayoutManager
 import androidx.recyclerview.widget.RecyclerView
 import com.jinbit.fastvideo.download.DownloadRepository
@@ -95,19 +94,23 @@ class VideosViewController(
         titleCol.addView(tvSummary)
 
         btnSort = chipBtn("最新 ▾") {
-            val labels = arrayOf("按最新时间排序", "按文件大小排序", "按名称排序")
-            AlertDialog.Builder(context)
-                .setTitle("排序方式")
-                .setItems(labels) { _, which ->
-                    sortMode = SortMode.entries[which]
-                    btnSort.text = when (sortMode) {
-                        SortMode.NEWEST -> "最新 ▾"
-                        SortMode.LARGEST -> "大小 ▾"
-                        SortMode.NAME -> "名称 ▾"
-                    }
-                    applyFilterAndSort()
+            val labels = listOf("按最新时间排序", "按文件大小排序", "按名称排序")
+            BrowserSheets.showSingleChoicePopover(
+                context = context,
+                anchorView = btnSort,
+                title = "排序方式",
+                options = labels,
+                selectedIndex = sortMode.ordinal,
+                widthDp = 264
+            ) { which ->
+                sortMode = SortMode.entries[which]
+                btnSort.text = when (sortMode) {
+                    SortMode.NEWEST -> "最新 ▾"
+                    SortMode.LARGEST -> "大小 ▾"
+                    SortMode.NAME -> "名称 ▾"
                 }
-                .show()
+                applyFilterAndSort()
+            }
         }
         val btnRefresh = chipBtn("↻ 刷新") { reloadVideos() }
 
@@ -364,7 +367,7 @@ class VideosViewController(
                 PlayerActivity.launchLocal(context, item.file)
             }
             btnMore.setOnClickListener {
-                showVideoMenu(item)
+                showVideoMenu(item, btnMore)
             }
         }
 
@@ -467,55 +470,36 @@ class VideosViewController(
         }
     }
 
-    private fun showVideoMenu(item: LocalVideoItem) {
-        val options = arrayOf("▶ 立即播放", "✎ 重命名文件", "🗑 删除本地文件")
-        AlertDialog.Builder(context)
-            .setTitle(item.name)
-            .setItems(options) { _, which ->
-                when (which) {
-                    0 -> PlayerActivity.launchLocal(context, item.file)
-                    1 -> {
-                        val et = EditText(context).apply {
-                            setText(item.name)
-                            setSelection(text.length)
-                            setPadding(dp(18), dp(14), dp(18), dp(14))
-                        }
-                        AlertDialog.Builder(context)
-                            .setTitle("重命名视频")
-                            .setView(et)
-                            .setPositiveButton("保存") { _, _ ->
-                                val newBase = StoragePaths.sanitizeFileName(et.text?.toString().orEmpty())
-                                val dest = File(item.file.parentFile, "$newBase.${item.file.extension}")
-                                if (item.file.renameTo(dest)) {
-                                    reloadVideos()
-                                } else {
-                                    Toast.makeText(context, "重命名失败", Toast.LENGTH_SHORT).show()
-                                }
-                            }
-                            .setNegativeButton("取消", null)
-                            .show()
-                    }
-                    2 -> {
-                        AlertDialog.Builder(context)
-                            .setTitle("确认删除视频")
-                            .setMessage("确定从手机彻底删除该文件（释放 ${StoragePaths.formatBytes(item.sizeBytes)}）吗？\n\n${item.file.name}")
-                            .setPositiveButton("彻底删除") { _, _ ->
-                                // Also delete matching .srt if present
-                                val srt = File(item.file.parentFile, "${item.file.nameWithoutExtension}.srt")
-                                if (srt.exists()) srt.delete()
-                                if (item.file.delete()) {
-                                    Toast.makeText(context, "已删除并释放空间", Toast.LENGTH_SHORT).show()
-                                    reloadVideos()
-                                } else {
-                                    Toast.makeText(context, "删除失败，请检查所有文件管理权限", Toast.LENGTH_SHORT).show()
-                                }
-                            }
-                            .setNegativeButton("取消", null)
-                            .show()
-                    }
+    private fun showVideoMenu(item: LocalVideoItem, anchorView: View) {
+        BrowserSheets.showVideoItemActionsPopover(
+            context = context,
+            anchorView = anchorView,
+            videoName = item.name,
+            fileDisplayName = item.file.name,
+            fileSizeLabel = StoragePaths.formatBytes(item.sizeBytes),
+            onPlay = {
+                PlayerActivity.launchLocal(context, item.file)
+            },
+            onRename = { rawName ->
+                val newBase = StoragePaths.sanitizeFileName(rawName)
+                val dest = File(item.file.parentFile, "$newBase.${item.file.extension}")
+                if (item.file.renameTo(dest)) {
+                    reloadVideos()
+                } else {
+                    Toast.makeText(context, "重命名失败", Toast.LENGTH_SHORT).show()
+                }
+            },
+            onDelete = {
+                val srt = File(item.file.parentFile, "${item.file.nameWithoutExtension}.srt")
+                if (srt.exists()) srt.delete()
+                if (item.file.delete()) {
+                    Toast.makeText(context, "已删除并释放空间", Toast.LENGTH_SHORT).show()
+                    reloadVideos()
+                } else {
+                    Toast.makeText(context, "删除失败，请检查所有文件管理权限", Toast.LENGTH_SHORT).show()
                 }
             }
-            .show()
+        )
     }
 
     private fun chipBtn(label: String, onClick: () -> Unit): TextView {

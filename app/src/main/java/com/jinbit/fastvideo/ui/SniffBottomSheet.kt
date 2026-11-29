@@ -28,7 +28,6 @@ import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
-import androidx.appcompat.app.AlertDialog
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowInsetsCompat
 import com.google.android.material.bottomsheet.BottomSheetBehavior
@@ -210,18 +209,21 @@ class SniffBottomSheet(
                         val resPart = g.bestResolutionLabel.ifBlank { "${g.variants.size}清晰度" }
                         val sizePart = if (g.maxEstimatedBytes > 0L) " · ${StoragePaths.formatBytes(g.maxEstimatedBytes)}" else ""
                         "[$durPart · $resPart$sizePart] ${g.displayTitle.take(24)}"
-                    }.toTypedArray()
-                    AlertDialog.Builder(context)
-                        .setTitle("切换视频源（长视频优先）")
-                        .setSingleChoiceItems(items, groupIndex) { dlg, which ->
-                            groupIndex = which
-                            selectedGroupId = groups[which].id
-                            userManuallySelectedGroup = (which != 0)
-                            selectedVariantIndex = defaultVariantIndex(groups[which])
-                            renderInto(container)
-                            dlg.dismiss()
-                        }
-                        .show()
+                    }
+                    BrowserSheets.showSingleChoicePopover(
+                        context = context,
+                        anchorView = this,
+                        title = "切换视频源（长视频优先）",
+                        options = items,
+                        selectedIndex = groupIndex,
+                        widthDp = 340
+                    ) { which ->
+                        groupIndex = which
+                        selectedGroupId = groups[which].id
+                        userManuallySelectedGroup = (which != 0)
+                        selectedVariantIndex = defaultVariantIndex(groups[which])
+                        renderInto(container)
+                    }
                 }
             }
             headerRow.addView(switchBtn)
@@ -448,18 +450,18 @@ class SniffBottomSheet(
     private fun enqueueDownload(group: SniffedMediaGroup, variant: MediaVariant) {
         val existingFile = StoragePaths.findExistingDownloadedFile(group.displayTitle, variant.label)
         if (existingFile != null) {
-            AlertDialog.Builder(context)
-                .setTitle("该清晰度已下载")
-                .setMessage("本地已存在：\n${existingFile.name}\n\n是否直接打开播放，还是重新下载覆盖？")
-                .setPositiveButton("直接播放") { _, _ ->
+            BrowserSheets.showExistingDownloadPopover(
+                context = context,
+                anchorView = null,
+                fileName = existingFile.name,
+                onPlayExisting = {
                     onBeforePlay()
                     PlayerActivity.launchLocal(context, existingFile)
-                }
-                .setNeutralButton("重新下载") { _, _ ->
+                },
+                onRedownload = {
                     doStartDownload(group, variant)
                 }
-                .setNegativeButton("取消", null)
-                .show()
+            )
             return
         }
         doStartDownload(group, variant)
@@ -517,23 +519,17 @@ class SniffBottomSheet(
     }
 
     private fun showRenameDialog(group: SniffedMediaGroup, onRenamed: () -> Unit) {
-        val input = EditText(context).apply {
-            setText(group.displayTitle)
-            setSelection(text.length)
-            setPadding(dp(18), dp(14), dp(18), dp(14))
-        }
-        AlertDialog.Builder(context)
-            .setTitle("重命名视频")
-            .setView(input)
-            .setPositiveButton("确定") { _, _ ->
-                val newName = input.text?.toString()?.trim().orEmpty()
-                if (newName.isNotBlank()) {
-                    group.customTitle = newName
-                    onRenamed()
-                }
+        BrowserSheets.showRenamePopover(
+            context = context,
+            anchorView = null,
+            title = "重命名视频",
+            initialValue = group.displayTitle
+        ) { newName ->
+            if (newName.isNotBlank()) {
+                group.customTitle = newName
+                onRenamed()
             }
-            .setNegativeButton("取消", null)
-            .show()
+        }
     }
 
     private fun loadCoverImage(url: String?, headers: Map<String, String>, target: ImageView) {
