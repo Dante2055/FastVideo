@@ -60,7 +60,10 @@ class MainActivity : AppCompatActivity() {
         requestNecessaryPermissionsIfNeeded()
 
         browserController = BrowserViewController(this) {}
-        downloadsController = DownloadsViewController(this, lifecycleScope)
+        downloadsController = DownloadsViewController(this, lifecycleScope) { originUrl ->
+            switchTab(0)
+            browserController.openOrFocusOriginUrl(originUrl)
+        }
         videosController = VideosViewController(this, lifecycleScope)
 
         buildMainLayout()

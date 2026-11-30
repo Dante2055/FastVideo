@@ -1,8 +1,14 @@
 package com.jinbit.fastvideo.ui
 
 import android.content.Context
+import android.graphics.Canvas
 import android.graphics.Color
+import android.graphics.ColorFilter
+import android.graphics.Paint
+import android.graphics.Path
+import android.graphics.PixelFormat
 import android.graphics.Typeface
+import android.graphics.drawable.Drawable
 import android.graphics.drawable.GradientDrawable
 import android.os.Environment
 import android.os.StatFs
@@ -14,6 +20,7 @@ import android.view.ViewGroup
 import android.view.ViewGroup.LayoutParams.MATCH_PARENT
 import android.view.ViewGroup.LayoutParams.WRAP_CONTENT
 import android.widget.FrameLayout
+import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.ProgressBar
 import android.widget.TextView
@@ -32,7 +39,8 @@ import java.io.File
 
 class DownloadsViewController(
     private val context: Context,
-    scope: CoroutineScope
+    scope: CoroutineScope,
+    private val onOpenPageUrl: (String) -> Unit
 ) {
     val rootView: LinearLayout = LinearLayout(context).apply {
         orientation = LinearLayout.VERTICAL
@@ -172,6 +180,22 @@ class DownloadsViewController(
             maxLines = 2
             ellipsize = TextUtils.TruncateAt.END
         }
+        private val btnOpenOrigin = FrameLayout(context).apply {
+            background = GradientDrawable().apply {
+                setColor(Color.parseColor("#F1F5F9"))
+                cornerRadius = dp(8).toFloat()
+            }
+            contentDescription = "打开原网页"
+            isClickable = true
+            isFocusable = true
+            addView(
+                ImageView(context).apply {
+                    scaleType = ImageView.ScaleType.CENTER
+                    setImageDrawable(createOpenOriginArrowDrawable(Color.parseColor("#475569")))
+                },
+                FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT)
+            )
+        }
         private val progressBar = ProgressBar(context, null, android.R.attr.progressBarStyleHorizontal).apply {
             max = 100
         }
@@ -185,7 +209,18 @@ class DownloadsViewController(
         }
 
         init {
-            card.addView(tvTitle)
+            val titleRow = LinearLayout(context).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.TOP
+            }
+            titleRow.addView(tvTitle, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
+            titleRow.addView(
+                btnOpenOrigin,
+                LinearLayout.LayoutParams(dp(28), dp(28)).apply {
+                    leftMargin = dp(8)
+                }
+            )
+            card.addView(titleRow)
             card.addView(progressBar, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply {
                 topMargin = dp(8)
                 bottomMargin = dp(6)
@@ -205,6 +240,16 @@ class DownloadsViewController(
         fun bind(task: DownloadTask) {
             tvTitle.text = "[${task.resolutionLabel}] ${task.title}"
             progressBar.progress = task.progressPercent
+            val originUrl = task.effectivePageUrl
+            if (originUrl.isNotBlank()) {
+                btnOpenOrigin.visibility = View.VISIBLE
+                btnOpenOrigin.setOnClickListener {
+                    onOpenPageUrl(originUrl)
+                }
+            } else {
+                btnOpenOrigin.visibility = View.GONE
+                btnOpenOrigin.setOnClickListener(null)
+            }
 
             when (task.status) {
                 TaskStatus.DOWNLOADING, TaskStatus.QUEUED, TaskStatus.MUXING -> {
@@ -302,6 +347,52 @@ class DownloadsViewController(
                 setColor(Color.parseColor(bgHex))
                 cornerRadius = dp(8).toFloat()
             }
+        }
+    }
+
+    private fun createOpenOriginArrowDrawable(color: Int): Drawable {
+        val density = context.resources.displayMetrics.density
+        fun dpF(v: Float) = v * density
+        return object : Drawable() {
+            private val stroke = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                style = Paint.Style.STROKE
+                strokeWidth = dpF(1.65f)
+                strokeCap = Paint.Cap.ROUND
+                strokeJoin = Paint.Join.ROUND
+                this.color = color
+            }
+            private val path = Path()
+
+            override fun getIntrinsicWidth(): Int = (16 * density).toInt()
+            override fun getIntrinsicHeight(): Int = (16 * density).toInt()
+
+            override fun draw(canvas: Canvas) {
+                val cx = bounds.exactCenterX()
+                val cy = bounds.exactCenterY()
+                // Crisp north-east external link arrow (↗)
+                val x0 = cx - dpF(3.6f)
+                val y0 = cy + dpF(3.6f)
+                val x1 = cx + dpF(3.6f)
+                val y1 = cy - dpF(3.6f)
+                canvas.drawLine(x0, y0, x1, y1, stroke)
+
+                path.reset()
+                path.moveTo(x1 - dpF(4.4f), y1)
+                path.lineTo(x1, y1)
+                path.lineTo(x1, y1 + dpF(4.4f))
+                canvas.drawPath(path, stroke)
+            }
+
+            override fun setAlpha(alpha: Int) {
+                stroke.alpha = alpha
+            }
+
+            override fun setColorFilter(colorFilter: ColorFilter?) {
+                stroke.colorFilter = colorFilter
+            }
+
+            @Deprecated("Deprecated in Java")
+            override fun getOpacity(): Int = PixelFormat.TRANSLUCENT
         }
     }
 

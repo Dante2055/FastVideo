@@ -47,6 +47,7 @@ import com.jinbit.fastvideo.R
 import com.jinbit.fastvideo.download.DownloadRepository
 import com.jinbit.fastvideo.model.BookmarkItem
 import com.jinbit.fastvideo.model.StoragePaths
+import com.jinbit.fastvideo.model.VideoFolderBucket
 import com.jinbit.fastvideo.sniffer.AdBlocker
 import java.util.Collections
 
@@ -2078,6 +2079,469 @@ object BrowserSheets {
                 session.dismiss()
             }
         }
+    }
+
+    fun showVideoLibraryScopePopover(
+        context: Context,
+        anchorView: View,
+        currentModeProvider: () -> String,
+        selectedFolderProvider: () -> String,
+        allBucketsProvider: () -> List<VideoFolderBucket>,
+        hiddenFoldersProvider: () -> Set<String>,
+        onSelectDownloaded: () -> Unit,
+        onSelectAllEnabled: () -> Unit,
+        onSelectSingleFolder: (VideoFolderBucket) -> Unit,
+        onSaveHiddenFolders: (Set<String>) -> Unit
+    ) {
+        val dm = context.resources.displayMetrics
+        openPopoverSession(context, anchorView, initialWidthDp = 344) { session ->
+            val mode = currentModeProvider()
+            val selectedCanon = selectedFolderProvider()
+            val allBuckets = allBucketsProvider()
+            val hiddenSet = hiddenFoldersProvider()
+            val enabledBuckets = allBuckets.filter { it.canonicalPath !in hiddenSet }
+
+            val outer = LinearLayout(context).apply {
+                orientation = LinearLayout.VERTICAL
+                setPadding(0, 0, 0, dp(10, context))
+            }
+            outer.addView(buildPopoverHeader(context, session, title = "视频显示范围"))
+            outer.addView(View(context).apply {
+                setBackgroundColor(Color.parseColor("#F1F4F8"))
+            }, LinearLayout.LayoutParams(MATCH_PARENT, dp(1, context)).apply {
+                bottomMargin = dp(8, context)
+            })
+
+            val body = LinearLayout(context).apply {
+                orientation = LinearLayout.VERTICAL
+                setPadding(dp(12, context), 0, dp(12, context), 0)
+            }
+
+            fun scopeMainOption(
+                icon: SheetIconKind,
+                iconTint: String,
+                iconBg: String,
+                title: String,
+                subtitle: String,
+                selected: Boolean,
+                onClick: () -> Unit
+            ): LinearLayout {
+                val card = LinearLayout(context).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    gravity = Gravity.CENTER_VERTICAL
+                    setPadding(dp(11, context), dp(10, context), dp(11, context), dp(10, context))
+                    background = GradientDrawable().apply {
+                        setColor(Color.parseColor(if (selected) "#F2FBF6" else "#F8FAFC"))
+                        cornerRadius = dp(13, context).toFloat()
+                        setStroke(
+                            dp(if (selected) 2 else 1, context),
+                            Color.parseColor(if (selected) "#18B368" else "#EEF2F6")
+                        )
+                    }
+                    isClickable = true
+                    isFocusable = true
+                    setOnClickListener { onClick() }
+                    layoutParams = LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply {
+                        topMargin = dp(3, context)
+                        bottomMargin = dp(3, context)
+                    }
+                }
+                card.addView(buildIconBadge(context, icon, iconTint, iconBg, sizeDp = 34))
+                val textCol = LinearLayout(context).apply {
+                    orientation = LinearLayout.VERTICAL
+                    setPadding(dp(10, context), 0, dp(6, context), 0)
+                }
+                textCol.addView(TextView(context).apply {
+                    text = title
+                    setTextColor(Color.parseColor(if (selected) "#138A4E" else "#1A1D1F"))
+                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
+                    typeface = Typeface.DEFAULT_BOLD
+                })
+                textCol.addView(TextView(context).apply {
+                    text = subtitle
+                    setTextColor(Color.parseColor("#7A828C"))
+                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.2f)
+                    setPadding(0, dp(1, context), 0, 0)
+                })
+                card.addView(textCol, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
+                if (selected) {
+                    card.addView(
+                        ImageView(context).apply {
+                            scaleType = ImageView.ScaleType.CENTER
+                            setImageDrawable(createSheetVectorDrawable(context, SheetIconKind.CHECK_MARK, Color.parseColor("#18B368")))
+                        },
+                        LinearLayout.LayoutParams(dp(20, context), dp(20, context))
+                    )
+                }
+                return card
+            }
+
+            body.addView(
+                scopeMainOption(
+                    icon = SheetIconKind.STREAM_MUX,
+                    iconTint = "#18B368",
+                    iconBg = "#E6F8EE",
+                    title = "FastVideo 下载",
+                    subtitle = "仅显示本应用默认下载目录中的视频",
+                    selected = (mode == "downloaded")
+                ) {
+                    onSelectDownloaded()
+                    session.dismiss()
+                }
+            )
+
+            val allSubText = if (allBuckets.isEmpty()) {
+                "扫描并汇总设备与外接存储中的视频"
+            } else {
+                "汇总已启用目录（已启用 ${enabledBuckets.size}/${allBuckets.size} 个目录）"
+            }
+            body.addView(
+                scopeMainOption(
+                    icon = SheetIconKind.FOLDER,
+                    iconTint = "#2563EB",
+                    iconBg = "#DBEAFE",
+                    title = "所有视频",
+                    subtitle = allSubText,
+                    selected = (mode == "all_enabled")
+                ) {
+                    onSelectAllEnabled()
+                    session.dismiss()
+                }
+            )
+
+            // Folder quick-jump & multi-select hide section
+            val folderHeaderRow = LinearLayout(context).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                setPadding(dp(2, context), dp(10, context), dp(2, context), dp(6, context))
+            }
+            folderHeaderRow.addView(TextView(context).apply {
+                text = "按文件夹查看 (${enabledBuckets.size})"
+                setTextColor(Color.parseColor("#6F767E"))
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+                typeface = Typeface.DEFAULT_BOLD
+            }, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
+
+            val btnManageFolders = TextView(context).apply {
+                text = "管理/隐藏目录 (${allBuckets.size}) ›"
+                setTextColor(Color.parseColor("#18B368"))
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+                typeface = Typeface.DEFAULT_BOLD
+                setPadding(dp(9, context), dp(4, context), dp(9, context), dp(4, context))
+                background = GradientDrawable().apply {
+                    setColor(Color.parseColor("#E8F8F0"))
+                    cornerRadius = dp(11, context).toFloat()
+                }
+                isClickable = true
+                isFocusable = true
+                setOnClickListener {
+                    if (allBuckets.isEmpty()) {
+                        Toast.makeText(context, "暂未扫描到本地视频文件夹", Toast.LENGTH_SHORT).show()
+                    } else {
+                        session.push(356) { sub ->
+                            buildManageVideoFoldersView(
+                                session = sub,
+                                allBuckets = allBuckets,
+                                initialHidden = hiddenFoldersProvider(),
+                                onApply = { updatedHidden ->
+                                    onSaveHiddenFolders(updatedHidden)
+                                    sub.dismiss()
+                                }
+                            )
+                        }
+                    }
+                }
+            }
+            folderHeaderRow.addView(btnManageFolders)
+            body.addView(folderHeaderRow)
+
+            val maxListH = (dm.heightPixels * 0.34f).toInt().coerceAtLeast(dp(140, context))
+            val folderScroll = CappedScrollView(context, maxListH)
+            val folderCol = LinearLayout(context).apply {
+                orientation = LinearLayout.VERTICAL
+            }
+
+            if (enabledBuckets.isEmpty()) {
+                folderCol.addView(TextView(context).apply {
+                    text = if (allBuckets.isEmpty()) {
+                        "设备中暂无视频文件夹"
+                    } else {
+                        "全部目录均已隐藏，点击右上角「管理/隐藏目录」勾选恢复"
+                    }
+                    setTextColor(Color.parseColor("#8A9099"))
+                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.2f)
+                    gravity = Gravity.CENTER
+                    setPadding(dp(12, context), dp(16, context), dp(12, context), dp(14, context))
+                })
+            } else {
+                enabledBuckets.forEach { bucket ->
+                    val isSelFolder = (mode == "single_folder" && selectedCanon == bucket.canonicalPath)
+                    val row = LinearLayout(context).apply {
+                        orientation = LinearLayout.HORIZONTAL
+                        gravity = Gravity.CENTER_VERTICAL
+                        setPadding(dp(11, context), dp(8, context), dp(10, context), dp(8, context))
+                        background = GradientDrawable().apply {
+                            setColor(Color.parseColor(if (isSelFolder) "#F2FBF6" else "#F8FAFC"))
+                            cornerRadius = dp(11, context).toFloat()
+                            setStroke(
+                                dp(if (isSelFolder) 2 else 1, context),
+                                Color.parseColor(if (isSelFolder) "#18B368" else "#EEF2F6")
+                            )
+                        }
+                        isClickable = true
+                        isFocusable = true
+                        setOnClickListener {
+                            onSelectSingleFolder(bucket)
+                            session.dismiss()
+                        }
+                        layoutParams = LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply {
+                            topMargin = dp(2, context)
+                            bottomMargin = dp(2, context)
+                        }
+                    }
+
+                    val textCol = LinearLayout(context).apply {
+                        orientation = LinearLayout.VERTICAL
+                        setPadding(0, 0, dp(8, context), 0)
+                    }
+                    textCol.addView(TextView(context).apply {
+                        text = bucket.folderName
+                        setTextColor(Color.parseColor(if (isSelFolder) "#138A4E" else "#1A1D1F"))
+                        setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.2f)
+                        typeface = Typeface.DEFAULT_BOLD
+                        maxLines = 1
+                        ellipsize = TextUtils.TruncateAt.END
+                    })
+                    textCol.addView(TextView(context).apply {
+                        text = bucket.displayPath
+                        setTextColor(Color.parseColor("#7A828C"))
+                        setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.6f)
+                        maxLines = 1
+                        ellipsize = TextUtils.TruncateAt.MIDDLE
+                    })
+                    row.addView(textCol, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
+
+                    row.addView(TextView(context).apply {
+                        text = "${bucket.videos.size} 部"
+                        setTextColor(Color.parseColor("#18B368"))
+                        setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
+                        typeface = Typeface.DEFAULT_BOLD
+                        setPadding(0, 0, if (isSelFolder) dp(6, context) else 0, 0)
+                    })
+
+                    if (isSelFolder) {
+                        row.addView(
+                            ImageView(context).apply {
+                                scaleType = ImageView.ScaleType.CENTER
+                                setImageDrawable(createSheetVectorDrawable(context, SheetIconKind.CHECK_MARK, Color.parseColor("#18B368")))
+                            },
+                            LinearLayout.LayoutParams(dp(18, context), dp(18, context))
+                        )
+                    }
+                    folderCol.addView(row)
+                }
+            }
+
+            folderScroll.addView(folderCol, ViewGroup.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
+            body.addView(folderScroll, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
+            outer.addView(body)
+            outer
+        }
+    }
+
+    private fun buildManageVideoFoldersView(
+        session: PopoverSession,
+        allBuckets: List<VideoFolderBucket>,
+        initialHidden: Set<String>,
+        onApply: (Set<String>) -> Unit
+    ): View {
+        val context = session.context
+        val dm = context.resources.displayMetrics
+        val workingHidden = LinkedHashSet<String>(initialHidden)
+
+        val outer = LinearLayout(context).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(0, 0, 0, dp(12, context))
+        }
+
+        val headerView = buildPopoverHeader(
+            context = context,
+            session = session,
+            title = "显示/隐藏文件夹",
+            badgeText = "${allBuckets.size - workingHidden.size}/${allBuckets.size}"
+        )
+        outer.addView(headerView)
+        outer.addView(View(context).apply {
+            setBackgroundColor(Color.parseColor("#F1F4F8"))
+        }, LinearLayout.LayoutParams(MATCH_PARENT, dp(1, context)))
+
+        // Batch action bar: hint + 全选 / 全不选
+        val batchRow = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(14, context), dp(8, context), dp(12, context), dp(6, context))
+        }
+        val tvBatchSummary = TextView(context).apply {
+            text = "已勾选 ${allBuckets.size - workingHidden.size} 个，隐藏 ${workingHidden.size} 个"
+            setTextColor(Color.parseColor("#6F767E"))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
+        }
+        batchRow.addView(tvBatchSummary, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
+
+        val rowUpdaters = ArrayList<() -> Unit>(allBuckets.size)
+        fun refreshAllStates() {
+            val enabledCnt = allBuckets.count { it.canonicalPath !in workingHidden }
+            val hiddenCnt = allBuckets.size - enabledCnt
+            (headerView.getChildAt(2) as? TextView)?.text = "$enabledCnt/${allBuckets.size}"
+            tvBatchSummary.text = "已勾选 $enabledCnt 个，隐藏 $hiddenCnt 个"
+            rowUpdaters.forEach { it.invoke() }
+        }
+
+        fun miniBatchBtn(label: String, onClick: () -> Unit): TextView {
+            return TextView(context).apply {
+                text = label
+                setTextColor(Color.parseColor("#475569"))
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
+                typeface = Typeface.DEFAULT_BOLD
+                setPadding(dp(9, context), dp(4, context), dp(9, context), dp(4, context))
+                background = GradientDrawable().apply {
+                    setColor(Color.parseColor("#EEF2F6"))
+                    cornerRadius = dp(9, context).toFloat()
+                }
+                isClickable = true
+                isFocusable = true
+                setOnClickListener { onClick() }
+            }
+        }
+
+        batchRow.addView(miniBatchBtn("全选") {
+            workingHidden.clear()
+            refreshAllStates()
+        })
+        batchRow.addView(miniBatchBtn("全隐藏") {
+            allBuckets.forEach { workingHidden.add(it.canonicalPath) }
+            refreshAllStates()
+        }, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply {
+            leftMargin = dp(6, context)
+        })
+        outer.addView(batchRow)
+
+        val maxScrollH = (dm.heightPixels * 0.46f).toInt().coerceAtLeast(dp(180, context))
+        val listScroll = CappedScrollView(context, maxScrollH)
+        val listCol = LinearLayout(context).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(12, context), dp(2, context), dp(12, context), dp(4, context))
+        }
+
+        allBuckets.forEach { bucket ->
+            val row = LinearLayout(context).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                setPadding(dp(11, context), dp(9, context), dp(11, context), dp(9, context))
+                isClickable = true
+                isFocusable = true
+                layoutParams = LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply {
+                    topMargin = dp(3, context)
+                    bottomMargin = dp(3, context)
+                }
+            }
+
+            val checkBox = FrameLayout(context).apply {
+                layoutParams = LinearLayout.LayoutParams(dp(22, context), dp(22, context))
+            }
+            val checkMarkIv = ImageView(context).apply {
+                scaleType = ImageView.ScaleType.CENTER
+                setImageDrawable(createSheetVectorDrawable(context, SheetIconKind.CHECK_MARK, Color.WHITE))
+            }
+            checkBox.addView(checkMarkIv, FrameLayout.LayoutParams(dp(16, context), dp(16, context), Gravity.CENTER))
+
+            val textCol = LinearLayout(context).apply {
+                orientation = LinearLayout.VERTICAL
+                setPadding(dp(10, context), 0, dp(6, context), 0)
+            }
+            val tvFolder = TextView(context).apply {
+                text = bucket.folderName
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f)
+                typeface = Typeface.DEFAULT_BOLD
+                maxLines = 1
+                ellipsize = TextUtils.TruncateAt.END
+            }
+            val tvSub = TextView(context).apply {
+                text = "${bucket.displayPath} · ${bucket.videos.size} 部 (${StoragePaths.formatBytes(bucket.totalBytes)})"
+                setTextColor(Color.parseColor("#7A828C"))
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.8f)
+                maxLines = 1
+                ellipsize = TextUtils.TruncateAt.MIDDLE
+                setPadding(0, dp(1, context), 0, 0)
+            }
+            textCol.addView(tvFolder)
+            textCol.addView(tvSub)
+
+            val tvHiddenBadge = TextView(context).apply {
+                text = "已隐藏"
+                setTextColor(Color.parseColor("#94A3B8"))
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f)
+                typeface = Typeface.DEFAULT_BOLD
+                setPadding(dp(6, context), dp(2, context), dp(6, context), dp(2, context))
+                background = GradientDrawable().apply {
+                    setColor(Color.parseColor("#F1F5F9"))
+                    cornerRadius = dp(6, context).toFloat()
+                }
+            }
+
+            row.addView(checkBox)
+            row.addView(textCol, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
+            row.addView(tvHiddenBadge)
+
+            val syncRow: () -> Unit = {
+                val enabled = bucket.canonicalPath !in workingHidden
+                checkBox.background = GradientDrawable().apply {
+                    setColor(Color.parseColor(if (enabled) "#18B368" else "#FFFFFF"))
+                    cornerRadius = dp(6, context).toFloat()
+                    if (!enabled) {
+                        setStroke(dp(2, context), Color.parseColor("#CBD5E1"))
+                    }
+                }
+                checkMarkIv.visibility = if (enabled) View.VISIBLE else View.GONE
+                tvFolder.setTextColor(Color.parseColor(if (enabled) "#1A1D1F" else "#94A3B8"))
+                tvHiddenBadge.visibility = if (enabled) View.GONE else View.VISIBLE
+                row.background = GradientDrawable().apply {
+                    setColor(Color.parseColor(if (enabled) "#F8FAFC" else "#F4F6F8"))
+                    cornerRadius = dp(11, context).toFloat()
+                    setStroke(dp(1, context), Color.parseColor(if (enabled) "#E6ECF2" else "#EEF2F6"))
+                }
+            }
+            rowUpdaters.add(syncRow)
+            syncRow()
+
+            row.setOnClickListener {
+                if (!workingHidden.add(bucket.canonicalPath)) {
+                    workingHidden.remove(bucket.canonicalPath)
+                }
+                refreshAllStates()
+            }
+            listCol.addView(row)
+        }
+
+        listScroll.addView(listCol, ViewGroup.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
+        outer.addView(listScroll, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
+
+        val footerRow = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            setPadding(dp(12, context), dp(10, context), dp(12, context), 0)
+        }
+        val btnCancel = buildPillButton(context, "取消", bgHex = "#F1F3F6", textHex = "#475569") {
+            session.pop()
+        }
+        val btnSave = buildPillButton(context, "保存并查看", bgHex = "#18B368", textHex = "#FFFFFF") {
+            onApply(workingHidden.toSet())
+        }
+        footerRow.addView(btnCancel, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f).apply {
+            rightMargin = dp(8, context)
+        })
+        footerRow.addView(btnSave, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
+        outer.addView(footerRow)
+        return outer
     }
 
     private fun buildConfirmView(

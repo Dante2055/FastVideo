@@ -1355,6 +1355,26 @@ class BrowserViewController(
         loadUrlInActiveTab(url)
     }
 
+    fun openOrFocusOriginUrl(url: String) {
+        dismissUrlInputAndKeyboard()
+        val existingIdx = tabs.indexOfFirst { !it.isHomeVisible && it.currentUrl == url }
+        if (existingIdx >= 0) {
+            if (existingIdx != activeTabIndex) {
+                currentTab()?.let { pauseWebViewMedia(it.webView) }
+                activeTabIndex = existingIdx
+                syncActiveTabUi()
+            }
+            return
+        }
+        val active = currentTab()
+        if (active == null || active.isHomeVisible) {
+            loadUrlInActiveTab(url)
+        } else {
+            pauseWebViewMedia(active.webView)
+            createNewTab(initialUrl = url, switchToIt = true)
+        }
+    }
+
     private fun loadFromInput(raw: String) {
         val trimmed = raw.trim()
         if (trimmed.isEmpty()) return

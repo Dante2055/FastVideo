@@ -88,10 +88,38 @@ object DownloadRepository {
         prefs.edit().putBoolean("scan_hidden_nomedia_dirs", enabled).apply()
     }
 
-    fun getVideoLibraryScope(): Int = prefs.getInt("video_lib_scope", 0).coerceIn(0, 2)
+    fun getVideoLibraryMode(): String =
+        prefs.getString("video_lib_mode_v2", "downloaded").orEmpty().ifBlank { "downloaded" }
 
-    fun setVideoLibraryScope(scopeOrdinal: Int) {
-        prefs.edit().putInt("video_lib_scope", scopeOrdinal.coerceIn(0, 2)).apply()
+    fun getSelectedVideoFolder(): String =
+        prefs.getString("video_lib_selected_folder", "").orEmpty()
+
+    fun setVideoLibraryMode(mode: String, selectedFolderCanon: String = "") {
+        prefs.edit()
+            .putString("video_lib_mode_v2", mode)
+            .putString("video_lib_selected_folder", selectedFolderCanon)
+            .apply()
+    }
+
+    fun getHiddenVideoFolders(): Set<String> {
+        val raw = prefs.getString("hidden_video_folders_json", null) ?: return emptySet()
+        return try {
+            val arr = JSONArray(raw)
+            val out = LinkedHashSet<String>(arr.length())
+            for (i in 0 until arr.length()) {
+                val p = arr.optString(i)
+                if (p.isNotBlank()) out.add(p)
+            }
+            out
+        } catch (_: Exception) {
+            emptySet()
+        }
+    }
+
+    fun setHiddenVideoFolders(paths: Set<String>) {
+        val arr = JSONArray()
+        paths.forEach { if (it.isNotBlank()) arr.put(it) }
+        prefs.edit().putString("hidden_video_folders_json", arr.toString()).apply()
     }
 
     fun calculateReclaimableCacheBytes(): Long {
@@ -299,6 +327,7 @@ object DownloadRepository {
                         resolutionLabel = o.optString("resolutionLabel"),
                         sourceUrl = o.getString("sourceUrl"),
                         audioUrl = o.optString("audioUrl", "").takeIf { it.isNotBlank() },
+                        pageUrl = o.optString("pageUrl", ""),
                         isHls = o.optBoolean("isHls", true),
                         headers = hdrs,
                         targetPath = tgtPath,
@@ -331,6 +360,7 @@ object DownloadRepository {
                         .put("resolutionLabel", t.resolutionLabel)
                         .put("sourceUrl", t.sourceUrl)
                         .put("audioUrl", t.audioUrl.orEmpty())
+                        .put("pageUrl", t.pageUrl)
                         .put("isHls", t.isHls)
                         .put("headers", hdrObj)
                         .put("targetPath", t.targetPath)

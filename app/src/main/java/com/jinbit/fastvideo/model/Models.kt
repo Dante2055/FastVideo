@@ -71,6 +71,7 @@ data class DownloadTask(
     val resolutionLabel: String,
     val sourceUrl: String,
     val audioUrl: String? = null,
+    val pageUrl: String = "",
     val isHls: Boolean,
     val headers: Map<String, String>,
     val targetPath: String,
@@ -84,6 +85,14 @@ data class DownloadTask(
     val errorMessage: String = "",
     val createdAt: Long = System.currentTimeMillis()
 ) {
+    val effectivePageUrl: String
+        get() {
+            if (pageUrl.startsWith("http://") || pageUrl.startsWith("https://")) return pageUrl
+            val ref = headers["Referer"] ?: headers["referer"] ?: ""
+            if (ref.startsWith("http://") || ref.startsWith("https://")) return ref
+            return ""
+        }
+
     val progressPercent: Int
         get() = when {
             status == TaskStatus.COMPLETED -> 100
