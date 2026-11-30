@@ -71,6 +71,7 @@ class VideosViewController(
         setBackgroundColor(Color.parseColor("#F5F7FA"))
     }
 
+    private val tvHeaderTitle: TextView
     private val tvSummary: TextView
     private val searchInput: EditText
     private val btnScopeFilter: FrameLayout
@@ -115,12 +116,15 @@ class VideosViewController(
             gravity = Gravity.CENTER_VERTICAL
         }
         val titleCol = LinearLayout(context).apply { orientation = LinearLayout.VERTICAL }
-        titleCol.addView(TextView(context).apply {
-            text = "本地视频库"
+        tvHeaderTitle = TextView(context).apply {
+            text = resolveHeaderTitle()
             setTextColor(Color.parseColor("#1A1D1F"))
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 18f)
             typeface = Typeface.DEFAULT_BOLD
-        })
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+        }
+        titleCol.addView(tvHeaderTitle)
         tvSummary = TextView(context).apply {
             text = "正在扫描视频..."
             setTextColor(Color.parseColor("#6F767E"))
@@ -151,7 +155,12 @@ class VideosViewController(
         }
         val btnRefresh = chipBtn("↻ 刷新") { reloadVideos() }
 
-        titleRow.addView(titleCol, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
+        titleRow.addView(
+            titleCol,
+            LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f).apply {
+                rightMargin = dp(8)
+            }
+        )
         titleRow.addView(btnSort)
         titleRow.addView(btnRefresh, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply { leftMargin = dp(8) })
         header.addView(titleRow)
@@ -311,6 +320,18 @@ class VideosViewController(
         return if (context.resources.configuration.screenWidthDp >= 600) 2 else 1
     }
 
+    private fun resolveHeaderTitle(): String {
+        return when (currentMode) {
+            MODE_DOWNLOADED -> "FastVideo 下载"
+            MODE_SINGLE_FOLDER -> {
+                val bucketName = folderBuckets.firstOrNull { it.canonicalPath == selectedFolderCanon }?.folderName
+                bucketName?.takeIf { it.isNotBlank() }
+                    ?: File(selectedFolderCanon).name.ifBlank { "所有视频" }
+            }
+            else -> "所有视频"
+        }
+    }
+
     private fun syncScopeFilterButtonUi() {
         val isCustom = (currentMode != MODE_DOWNLOADED)
         val tint = Color.parseColor(if (isCustom) "#18B368" else "#475569")
@@ -412,6 +433,7 @@ class VideosViewController(
     fun reloadVideos() {
         reloadJob?.cancel()
         hiddenFolders = DownloadRepository.getHiddenVideoFolders()
+        tvHeaderTitle.text = resolveHeaderTitle()
         reloadJob = scope.launch {
             if (downloadedVideos.isEmpty() && allDeviceVideos.isEmpty()) {
                 tvSummary.text = "正在扫描视频..."
@@ -482,6 +504,7 @@ class VideosViewController(
 
         when (currentMode) {
             MODE_DOWNLOADED -> {
+                tvHeaderTitle.text = "FastVideo 下载"
                 val list = sortVideos(
                     if (q.isEmpty()) downloadedVideos
                     else downloadedVideos.filter { it.name.lowercase().contains(q) }
@@ -509,6 +532,7 @@ class VideosViewController(
                     applyFilterAndSort()
                     return
                 }
+                tvHeaderTitle.text = activeBucket.folderName
                 val list = sortVideos(
                     if (q.isEmpty()) activeBucket.videos
                     else activeBucket.videos.filter { it.name.lowercase().contains(q) }
@@ -520,6 +544,7 @@ class VideosViewController(
             }
 
             else -> {
+                tvHeaderTitle.text = "所有视频"
                 val enabledBuckets = folderBuckets.filter { it.canonicalPath !in hiddenFolders }
                 val enabledRaw = enabledBuckets.flatMap { it.videos }
                 val list = sortVideos(
