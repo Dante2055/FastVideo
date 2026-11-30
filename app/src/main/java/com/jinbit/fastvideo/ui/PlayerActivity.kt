@@ -79,6 +79,7 @@ import androidx.recyclerview.widget.LinearLayoutManager
 import androidx.recyclerview.widget.RecyclerView
 import com.jinbit.fastvideo.download.DownloadRepository
 import com.jinbit.fastvideo.model.LocalVideoItem
+import com.jinbit.fastvideo.model.LocalVideoScanner
 import com.jinbit.fastvideo.model.StoragePaths
 import com.jinbit.fastvideo.net.StreamingMediaSupport
 import kotlinx.coroutines.Dispatchers
@@ -171,6 +172,8 @@ class PlayerActivity : AppCompatActivity() {
     private var isLongPressSpeed = false
     private var isLocalFile = false
     private var resumeKey = ""
+    private var playlistScopeMode: String = PLAYLIST_MODE_DOWNLOADED
+    private var playlistFolderPath: String = ""
     private var currentResizeMode = AspectRatioFrameLayout.RESIZE_MODE_FIT
     private var autoRetriedOnce = false
 
@@ -219,10 +222,33 @@ class PlayerActivity : AppCompatActivity() {
             EXTRA_IS_LOCAL,
             uriStr.startsWith("/") || uriStr.startsWith("file://") || uriStr.startsWith("content://")
         )
-        resumeKey = uriStr
+        val resolvedFile = if (isLocalFile) {
+            LocalVideoScanner.resolveRealFileFromUri(this, uriStr)
+        } else null
+
+        resumeKey = resolvedFile?.absolutePath ?: uriStr
         currentLocalPath = if (isLocalFile) {
-            try { File(Uri.parse(uriStr).path ?: uriStr).canonicalPath } catch (_: Exception) { uriStr }
+            if (resolvedFile != null) {
+                try { resolvedFile.canonicalPath } catch (_: Exception) { resolvedFile.absolutePath }
+            } else {
+                try { File(Uri.parse(uriStr).path ?: uriStr).canonicalPath } catch (_: Exception) { uriStr }
+            }
         } else ""
+
+        val explicitMode = intent.getStringExtra(EXTRA_PLAYLIST_MODE)
+        val explicitFolder = intent.getStringExtra(EXTRA_PLAYLIST_FOLDER).orEmpty()
+        if (!explicitMode.isNullOrBlank()) {
+            playlistScopeMode = explicitMode
+            playlistFolderPath = explicitFolder.ifBlank { resolvedFile?.parentFile?.absolutePath.orEmpty() }
+        } else if (isLocalFile && resolvedFile?.parentFile != null) {
+            // Opened directly from system file manager / USB browser -> lock playlist to that same folder!
+            playlistScopeMode = PLAYLIST_MODE_FOLDER
+            playlistFolderPath = resolvedFile.parentFile!!.absolutePath
+        } else {
+            playlistScopeMode = PLAYLIST_MODE_DOWNLOADED
+            playlistFolderPath = ""
+        }
+
         if (currentLocalPath.isNotBlank()) {
             shuffleHistoryPaths.add(currentLocalPath)
             navHistoryPaths.add(currentLocalPath)
@@ -683,7 +709,6 @@ class PlayerActivity : AppCompatActivity() {
                     e.x > w * 0.67f -> seekRelative(15_000L)
                     else -> {
                         togglePlayPause()
-                        flashHud(if (player?.isPlaying == true) "▶ 继续播放" else "⏸ 已暂停")
                     }
                 }
                 return true
@@ -1591,42 +1616,36 @@ class PlayerActivity : AppCompatActivity() {
     private fun loadPlaylistAsync(openWhenLoaded: Boolean = false) {
         lifecycleScope.launch {
             val scanned = withContext(Dispatchers.IO) {
-                val exts = setOf("mp4", "mkv", "ts", "webm", "mov", "avi", "m4v")
-                val seenPaths = HashSet<String>()
-                val out = ArrayList<LocalVideoItem>()
-                for (dir in StoragePaths.allScanDirs()) {
-                    if (!dir.exists() || !dir.isDirectory) continue
-                    val files = dir.listFiles() ?: continue
-                    for (f in files) {
-                        if (!f.isFile || f.length() <= 0L) continue
-                        val ext = f.extension.lowercase()
-                        if (ext !in exts) continue
-                        if (f.name.endsWith(".part", true) || f.name.endsWith(".temp", true)) continue
-                        val canon = try { f.canonicalPath } catch (_: Exception) { f.absolutePath }
-                        if (seenPaths.add(canon)) {
-                            val cachedMeta = DownloadRepository.getCachedVideoMeta(f.absolutePath, f.length())
-                            val initRes = cachedMeta?.resolution?.ifBlank { null }
-                                ?: StoragePaths.guessResolutionFromName(f.nameWithoutExtension)
-                            out.add(
-                                LocalVideoItem(
-                                    file = f,
-                                    name = f.nameWithoutExtension,
-                                    sizeBytes = f.length(),
-                                    lastModified = f.lastModified(),
-                                    durationMs = cachedMeta?.durationMs ?: sharedDurationCache[f.absolutePath] ?: -1L,
-                                    resolution = initRes
-                                )
+                when (playlistScopeMode) {
+                    PLAYLIST_MODE_FOLDER -> {
+                        val folder = playlistFolderPath.takeIf { it.isNotBlank() }?.let { File(it) }
+                        if (folder != null && folder.exists() && folder.isDirectory) {
+                            LocalVideoScanner.scanSingleFolder(
+                                folder = folder,
+                                context = this@PlayerActivity,
+                                durationFallback = sharedDurationCache
                             )
+                        } else {
+                            LocalVideoScanner.scanDownloadedVideos(sharedDurationCache)
                         }
                     }
+                    PLAYLIST_MODE_ALL -> {
+                        LocalVideoScanner.scanAllDeviceVideos(
+                            context = this@PlayerActivity,
+                            includeHiddenAndNomedia = DownloadRepository.isScanHiddenDirsEnabled(),
+                            durationFallback = sharedDurationCache
+                        )
+                    }
+                    else -> {
+                        LocalVideoScanner.scanDownloadedVideos(sharedDurationCache)
+                    }
                 }
-                out
             }
             allLocalVideos = scanned
             applyPlaylistSortAndRefresh(scrollToCurrent = false)
             if (openWhenLoaded) {
                 if (allLocalVideos.isEmpty()) {
-                    Toast.makeText(this@PlayerActivity, "本地视频库暂无已下载影片", Toast.LENGTH_SHORT).show()
+                    Toast.makeText(this@PlayerActivity, "当前列表暂无本地视频", Toast.LENGTH_SHORT).show()
                 } else {
                     openPlaylistDrawer()
                 }
@@ -2321,6 +2340,12 @@ class PlayerActivity : AppCompatActivity() {
         const val EXTRA_IS_HLS = "extra_is_hls"
         const val EXTRA_IS_LOCAL = "extra_is_local"
         const val EXTRA_HEADERS_JSON = "extra_headers_json"
+        const val EXTRA_PLAYLIST_MODE = "extra_playlist_mode"
+        const val EXTRA_PLAYLIST_FOLDER = "extra_playlist_folder"
+
+        const val PLAYLIST_MODE_DOWNLOADED = "downloaded"
+        const val PLAYLIST_MODE_FOLDER = "folder"
+        const val PLAYLIST_MODE_ALL = "all"
 
         private val sharedThumbCache = object : LruCache<String, Bitmap>(16 * 1024) {
             override fun sizeOf(key: String, value: Bitmap): Int = value.byteCount / 1024
@@ -2352,13 +2377,22 @@ class PlayerActivity : AppCompatActivity() {
             )
         }
 
-        fun launchLocal(context: Context, file: File) {
+        fun launchLocal(
+            context: Context,
+            file: File,
+            playlistMode: String = PLAYLIST_MODE_DOWNLOADED,
+            playlistFolder: String? = null
+        ) {
             context.startActivity(
                 Intent(context, PlayerActivity::class.java).apply {
                     putExtra(EXTRA_URI, file.absolutePath)
                     putExtra(EXTRA_TITLE, file.nameWithoutExtension)
                     putExtra(EXTRA_IS_HLS, false)
                     putExtra(EXTRA_IS_LOCAL, true)
+                    putExtra(EXTRA_PLAYLIST_MODE, playlistMode)
+                    if (!playlistFolder.isNullOrBlank()) {
+                        putExtra(EXTRA_PLAYLIST_FOLDER, playlistFolder)
+                    }
                 }
             )
         }

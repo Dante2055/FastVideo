@@ -54,7 +54,7 @@ object BrowserSheets {
 
     private enum class SheetIconKind {
         STAR, BOOKMARKS, SHIELD, BROOM, SETTINGS,
-        THREADS, STREAM_MUX, SELF_HEAL, CHIP_DECODER, LOOP, SPEED_BOLT, FILTER,
+        THREADS, STREAM_MUX, SELF_HEAL, CHIP_DECODER, LOOP, SPEED_BOLT, FILTER, FOLDER,
         PIN_TOP, EDIT_PEN, DELETE_TRASH, DRAG_HANDLE, PLAY_TRIANGLE,
         HOME_TAB, PLUS, CLOSE_X, BACK_CHEVRON, FORWARD_CHEVRON, BACK_ARROW, CHECK_MARK
     }
@@ -912,6 +912,21 @@ object BrowserSheets {
                 checked = DownloadRepository.isShortClipFilterEnabled()
             ) { enabled ->
                 DownloadRepository.setShortClipFilterEnabled(enabled)
+            }
+        )
+        webCard.addView(buildDivider(context))
+
+        webCard.addView(
+            buildSwitchRow(
+                context = context,
+                iconKind = SheetIconKind.FOLDER,
+                iconTint = "#3B82F6",
+                iconBg = "#DBEAFE",
+                title = "扫描隐藏与 .nomedia 目录",
+                subtitle = "在本地视频库「按文件夹 / 全部视频」中收录带 .nomedia 的私人目录",
+                checked = DownloadRepository.isScanHiddenDirsEnabled()
+            ) { enabled ->
+                DownloadRepository.setScanHiddenDirsEnabled(enabled)
             }
         )
         webCard.addView(buildDivider(context))
@@ -2491,6 +2506,17 @@ object BrowserSheets {
                         path.lineTo(cx + dpF(1.7f), cy + dpF(6.0f))
                         path.lineTo(cx - dpF(1.7f), cy + dpF(4.5f))
                         path.lineTo(cx - dpF(1.7f), cy + dpF(0.6f))
+                        path.close()
+                        canvas.drawPath(path, stroke)
+                    }
+                    SheetIconKind.FOLDER -> {
+                        path.reset()
+                        path.moveTo(cx - dpF(6.6f), cy - dpF(5.0f))
+                        path.lineTo(cx - dpF(1.6f), cy - dpF(5.0f))
+                        path.lineTo(cx + dpF(0.2f), cy - dpF(3.0f))
+                        path.lineTo(cx + dpF(6.6f), cy - dpF(3.0f))
+                        path.lineTo(cx + dpF(6.6f), cy + dpF(5.4f))
+                        path.lineTo(cx - dpF(6.6f), cy + dpF(5.4f))
                         path.close()
                         canvas.drawPath(path, stroke)
                     }

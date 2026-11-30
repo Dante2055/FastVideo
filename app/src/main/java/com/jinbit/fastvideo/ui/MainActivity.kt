@@ -72,6 +72,9 @@ class MainActivity : AppCompatActivity() {
                 if (currentTab == 0 && browserController.handleBackPressed()) {
                     return
                 }
+                if (currentTab == 2 && videosController.handleBackPressed()) {
+                    return
+                }
                 if (currentTab != 0) {
                     switchTab(0)
                     return

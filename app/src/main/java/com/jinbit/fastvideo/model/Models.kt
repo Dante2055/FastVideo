@@ -104,7 +104,8 @@ data class LocalVideoItem(
     val sizeBytes: Long,
     val lastModified: Long,
     var durationMs: Long = -1L,
-    var resolution: String = ""
+    var resolution: String = "",
+    val folderLabel: String = ""
 )
 
 data class CachedVideoMeta(

@@ -82,6 +82,18 @@ object DownloadRepository {
         prefs.edit().putBoolean("filter_short_clips", enabled).apply()
     }
 
+    fun isScanHiddenDirsEnabled(): Boolean = prefs.getBoolean("scan_hidden_nomedia_dirs", true)
+
+    fun setScanHiddenDirsEnabled(enabled: Boolean) {
+        prefs.edit().putBoolean("scan_hidden_nomedia_dirs", enabled).apply()
+    }
+
+    fun getVideoLibraryScope(): Int = prefs.getInt("video_lib_scope", 0).coerceIn(0, 2)
+
+    fun setVideoLibraryScope(scopeOrdinal: Int) {
+        prefs.edit().putInt("video_lib_scope", scopeOrdinal.coerceIn(0, 2)).apply()
+    }
+
     fun calculateReclaimableCacheBytes(): Long {
         val activeIds = _tasks.value
             .filter { it.status != TaskStatus.COMPLETED }
