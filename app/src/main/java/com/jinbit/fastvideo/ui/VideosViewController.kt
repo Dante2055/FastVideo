@@ -468,8 +468,13 @@ class VideosViewController(
             View.GONE
         }
 
+        val statPath = if (currentMode == MODE_SINGLE_FOLDER && selectedFolderCanon.isNotBlank() && File(selectedFolderCanon).exists()) {
+            selectedFolderCanon
+        } else {
+            Environment.getExternalStorageDirectory().path
+        }
         val freeBytes = try {
-            StatFs(Environment.getExternalStorageDirectory().path).availableBytes
+            StatFs(statPath).availableBytes
         } catch (_: Exception) {
             0L
         }
@@ -489,7 +494,7 @@ class VideosViewController(
                 }
                 emptyView.visibility = if (list.isEmpty()) View.VISIBLE else View.GONE
                 val totalBytes = downloadedVideos.sumOf { it.sizeBytes }
-                tvSummary.text = "FastVideo 下载 · ${downloadedVideos.size} 部 (${StoragePaths.formatBytes(totalBytes)}) · 剩余 ${StoragePaths.formatBytes(freeBytes)}"
+                tvSummary.text = "共 ${downloadedVideos.size} 部 (${StoragePaths.formatBytes(totalBytes)}) · 剩余 ${StoragePaths.formatBytes(freeBytes)}"
             }
 
             MODE_SINGLE_FOLDER -> {
@@ -511,7 +516,7 @@ class VideosViewController(
                 adapter.submit(list, showFolderTag = false)
                 emptyView.text = if (q.isNotEmpty()) "该目录下未找到匹配视频" else "该目录暂无视频"
                 emptyView.visibility = if (list.isEmpty()) View.VISIBLE else View.GONE
-                tvSummary.text = "目录：${activeBucket.folderName} · ${activeBucket.videos.size} 部 (${StoragePaths.formatBytes(activeBucket.totalBytes)})"
+                tvSummary.text = "共 ${activeBucket.videos.size} 部 (${StoragePaths.formatBytes(activeBucket.totalBytes)}) · 剩余 ${StoragePaths.formatBytes(freeBytes)}"
             }
 
             else -> {
@@ -532,12 +537,7 @@ class VideosViewController(
                 }
                 emptyView.visibility = if (list.isEmpty()) View.VISIBLE else View.GONE
                 val totalBytes = enabledRaw.sumOf { it.sizeBytes }
-                val dirNote = if (hiddenFolders.isNotEmpty() && folderBuckets.isNotEmpty()) {
-                    "${enabledBuckets.size}/${folderBuckets.size} 目录"
-                } else {
-                    "${enabledBuckets.size} 目录"
-                }
-                tvSummary.text = "所有视频 ($dirNote) · ${enabledRaw.size} 部 (${StoragePaths.formatBytes(totalBytes)})"
+                tvSummary.text = "共 ${enabledRaw.size} 部 (${StoragePaths.formatBytes(totalBytes)}) · 剩余 ${StoragePaths.formatBytes(freeBytes)}"
             }
         }
     }
