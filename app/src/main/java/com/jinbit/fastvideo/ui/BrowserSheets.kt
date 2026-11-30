@@ -56,7 +56,7 @@ object BrowserSheets {
         STAR, BOOKMARKS, SHIELD, BROOM, SETTINGS,
         THREADS, STREAM_MUX, SELF_HEAL, CHIP_DECODER, LOOP, SPEED_BOLT, FILTER,
         PIN_TOP, EDIT_PEN, DELETE_TRASH, DRAG_HANDLE, PLAY_TRIANGLE,
-        HOME_TAB, PLUS, CLOSE_X, BACK_CHEVRON, BACK_ARROW, CHECK_MARK
+        HOME_TAB, PLUS, CLOSE_X, BACK_CHEVRON, FORWARD_CHEVRON, BACK_ARROW, CHECK_MARK
     }
 
     data class TabUiEntry(
@@ -78,7 +78,8 @@ object BrowserSheets {
         val context: Context,
         val dialog: Dialog,
         private val cardOuter: LinearLayout,
-        private val baseYTop: Int
+        private val baseYTop: Int,
+        private val availHeight: Int
     ) {
         private val stack = ArrayList<PopoverPage>()
 
@@ -121,19 +122,29 @@ object BrowserSheets {
             val top = stack.lastOrNull() ?: return
             val dm = context.resources.displayMetrics
             val targetWidth = minOf(dp(top.widthDp, context), dm.widthPixels - dp(20, context))
-            val targetTop = if (top.hasTextInput) {
+
+            val contentView = top.builder(this)
+            cardOuter.removeAllViews()
+            cardOuter.addView(contentView, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
+            cardOuter.measure(
+                View.MeasureSpec.makeMeasureSpec(targetWidth, View.MeasureSpec.EXACTLY),
+                View.MeasureSpec.makeMeasureSpec((availHeight * 0.88f).toInt(), View.MeasureSpec.AT_MOST)
+            )
+            val measuredH = cardOuter.measuredHeight
+            val safeMaxTop = (availHeight - measuredH - dp(24, context)).coerceAtLeast(dp(48, context))
+
+            val desiredTop = if (top.hasTextInput) {
                 minOf(baseYTop, (dm.heightPixels * 0.16f).toInt().coerceAtLeast(dp(52, context)))
             } else {
                 baseYTop
             }
+            val targetTop = minOf(desiredTop, safeMaxTop)
             val lp = cardOuter.layoutParams as? FrameLayout.LayoutParams
             if (lp != null && (lp.width != targetWidth || lp.topMargin != targetTop)) {
                 lp.width = targetWidth
                 lp.topMargin = targetTop
                 cardOuter.layoutParams = lp
             }
-            cardOuter.removeAllViews()
-            cardOuter.addView(top.builder(this), LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
         }
     }
 
@@ -151,16 +162,19 @@ object BrowserSheets {
         val dm = context.resources.displayMetrics
         val initWidth = minOf(dp(initialWidthDp, context), dm.widthPixels - dp(20, context))
 
-        val maxTop = (dm.heightPixels * 0.52f).toInt().coerceAtLeast(dp(56, context))
+        val visibleFrame = Rect()
+        anchorView?.rootView?.getWindowVisibleDisplayFrame(visibleFrame)
+        val availH = visibleFrame.height().takeIf { it > dp(240, context) } ?: dm.heightPixels
+
+        val maxTop = (availH * 0.52f).toInt().coerceAtLeast(dp(56, context))
         val yTop = if (anchorView != null) {
             val anchorLoc = IntArray(2)
             anchorView.getLocationOnScreen(anchorLoc)
-            val visibleFrame = Rect()
-            anchorView.rootView.getWindowVisibleDisplayFrame(visibleFrame)
-            val rawBelow = anchorLoc[1] + anchorView.height - visibleFrame.top + dp(6, context)
+            val frameTop = if (visibleFrame.height() > 0) visibleFrame.top else 0
+            val rawBelow = anchorLoc[1] + anchorView.height - frameTop + dp(6, context)
             rawBelow.coerceIn(dp(48, context), maxTop)
         } else {
-            (dm.heightPixels * 0.22f).toInt().coerceAtLeast(dp(56, context))
+            (availH * 0.22f).toInt().coerceAtLeast(dp(56, context))
         }
 
         val scrim = FrameLayout(context).apply {
@@ -189,7 +203,7 @@ object BrowserSheets {
             }
         )
 
-        val session = PopoverSession(context, dialog, cardOuter, yTop)
+        val session = PopoverSession(context, dialog, cardOuter, yTop, availH)
         scrim.setOnClickListener { session.dismiss() }
 
         dialog.setOnKeyListener { _, keyCode, event ->
@@ -1277,7 +1291,7 @@ object BrowserSheets {
                 })
             }
             if (idx < items.lastIndex) {
-                outer.addView(quickItem(SheetIconKind.DRAG_HANDLE, "#64748B", "#F1F5F9", "后移一位") {
+                outer.addView(quickItem(SheetIconKind.FORWARD_CHEVRON, "#3B82F6", "#DBEAFE", "后移一位") {
                     val next = items.toMutableList()
                     Collections.swap(next, idx, idx + 1)
                     DownloadRepository.saveBookmarks(next)
@@ -2548,6 +2562,13 @@ object BrowserSheets {
                         path.moveTo(cx + dpF(2.6f), cy - dpF(5.8f))
                         path.lineTo(cx - dpF(3.2f), cy)
                         path.lineTo(cx + dpF(2.6f), cy + dpF(5.8f))
+                        canvas.drawPath(path, stroke)
+                    }
+                    SheetIconKind.FORWARD_CHEVRON -> {
+                        path.reset()
+                        path.moveTo(cx - dpF(2.6f), cy - dpF(5.8f))
+                        path.lineTo(cx + dpF(3.2f), cy)
+                        path.lineTo(cx - dpF(2.6f), cy + dpF(5.8f))
                         canvas.drawPath(path, stroke)
                     }
                     SheetIconKind.BACK_ARROW -> {
