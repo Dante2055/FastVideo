@@ -1,26 +1,28 @@
 package com.jinbit.fastvideo.ui
 
+import android.annotation.SuppressLint
 import android.content.Context
-import android.graphics.Canvas
 import android.graphics.Color
-import android.graphics.ColorFilter
-import android.graphics.Paint
-import android.graphics.Path
-import android.graphics.PixelFormat
 import android.graphics.Typeface
-import android.graphics.drawable.Drawable
 import android.graphics.drawable.GradientDrawable
 import android.os.Environment
 import android.os.StatFs
+import android.text.SpannableStringBuilder
+import android.text.Spanned
+import android.text.StaticLayout
 import android.text.TextUtils
+import android.text.style.AbsoluteSizeSpan
+import android.text.style.ForegroundColorSpan
 import android.util.TypedValue
 import android.view.Gravity
+import android.view.MotionEvent
+import android.view.SoundEffectConstants
 import android.view.View
+import android.view.ViewConfiguration
 import android.view.ViewGroup
 import android.view.ViewGroup.LayoutParams.MATCH_PARENT
 import android.view.ViewGroup.LayoutParams.WRAP_CONTENT
 import android.widget.FrameLayout
-import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.ProgressBar
 import android.widget.TextView
@@ -36,6 +38,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.launch
 import java.io.File
+import kotlin.math.hypot
 
 class DownloadsViewController(
     private val context: Context,
@@ -50,7 +53,9 @@ class DownloadsViewController(
     private val tvFreeSpace: TextView
     private val btnThreads: TextView
     private val emptyView: TextView
+    private val rv: RecyclerView
     private val adapter = TaskAdapter()
+    private val touchSlop = ViewConfiguration.get(context).scaledTouchSlop
 
     init {
         val topBar = LinearLayout(context).apply {
@@ -94,7 +99,7 @@ class DownloadsViewController(
         rootView.addView(topBar, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
 
         val bodyFrame = FrameLayout(context)
-        val rv = RecyclerView(context).apply {
+        rv = RecyclerView(context).apply {
             layoutManager = LinearLayoutManager(context)
             adapter = this@DownloadsViewController.adapter
             setPadding(dp(12), dp(10), dp(12), dp(16))
@@ -142,6 +147,11 @@ class DownloadsViewController(
         }
     }
 
+    private fun expectedCardTitleWidth(): Int {
+        val listW = rv.width.takeIf { it > 0 } ?: context.resources.displayMetrics.widthPixels
+        return (listW - dp(12) * 2 - dp(14) * 2).coerceAtLeast(dp(120))
+    }
+
     private inner class TaskAdapter : RecyclerView.Adapter<TaskViewHolder>() {
         private var items: List<DownloadTask> = emptyList()
 
@@ -172,29 +182,15 @@ class DownloadsViewController(
         }
     }
 
+    @SuppressLint("ClickableViewAccessibility")
     private inner class TaskViewHolder(val card: LinearLayout) : RecyclerView.ViewHolder(card) {
         private val tvTitle = TextView(context).apply {
             setTextColor(Color.parseColor("#1A1D1F"))
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 14.5f)
             typeface = Typeface.DEFAULT_BOLD
+            setLineSpacing(dp(2).toFloat(), 1f)
             maxLines = 2
             ellipsize = TextUtils.TruncateAt.END
-        }
-        private val btnOpenOrigin = FrameLayout(context).apply {
-            background = GradientDrawable().apply {
-                setColor(Color.parseColor("#F1F5F9"))
-                cornerRadius = dp(8).toFloat()
-            }
-            contentDescription = "打开原网页"
-            isClickable = true
-            isFocusable = true
-            addView(
-                ImageView(context).apply {
-                    scaleType = ImageView.ScaleType.CENTER
-                    setImageDrawable(createOpenOriginArrowDrawable(Color.parseColor("#475569")))
-                },
-                FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT)
-            )
         }
         private val progressBar = ProgressBar(context, null, android.R.attr.progressBarStyleHorizontal).apply {
             max = 100
@@ -208,19 +204,17 @@ class DownloadsViewController(
             text = "删除"
         }
 
+        private var currentBaseTitle: String = ""
+        private var currentRenderedPrefix: String = ""
+        private var currentOriginUrl: String = ""
+        private var suffixVisibleStart: Int = -1
+        private var lastFormattedWidth: Int = 0
+        private var trackingSuffixTap: Boolean = false
+        private var downX: Float = 0f
+        private var downY: Float = 0f
+
         init {
-            val titleRow = LinearLayout(context).apply {
-                orientation = LinearLayout.HORIZONTAL
-                gravity = Gravity.TOP
-            }
-            titleRow.addView(tvTitle, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
-            titleRow.addView(
-                btnOpenOrigin,
-                LinearLayout.LayoutParams(dp(28), dp(28)).apply {
-                    leftMargin = dp(8)
-                }
-            )
-            card.addView(titleRow)
+            card.addView(tvTitle, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
             card.addView(progressBar, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply {
                 topMargin = dp(8)
                 bottomMargin = dp(6)
@@ -235,20 +229,185 @@ class DownloadsViewController(
                 leftMargin = dp(8)
             })
             card.addView(bottomRow)
+
+            tvTitle.addOnLayoutChangeListener { _, left, _, right, _, _, _, _, _ ->
+                val w = right - left
+                if (w > 0 && w != lastFormattedWidth) {
+                    applyFormattedTitle(w)
+                }
+            }
+
+            tvTitle.setOnTouchListener { v, event ->
+                when (event.actionMasked) {
+                    MotionEvent.ACTION_DOWN -> {
+                        if (isTouchOnOriginSuffix(event.x, event.y)) {
+                            trackingSuffixTap = true
+                            downX = event.x
+                            downY = event.y
+                            renderSuffixSpan(pressed = true)
+                            true
+                        } else {
+                            trackingSuffixTap = false
+                            false
+                        }
+                    }
+                    MotionEvent.ACTION_MOVE -> {
+                        if (trackingSuffixTap) {
+                            if (hypot(event.x - downX, event.y - downY) > touchSlop * 1.5f) {
+                                trackingSuffixTap = false
+                                renderSuffixSpan(pressed = false)
+                            }
+                            true
+                        } else {
+                            false
+                        }
+                    }
+                    MotionEvent.ACTION_UP -> {
+                        if (trackingSuffixTap) {
+                            trackingSuffixTap = false
+                            renderSuffixSpan(pressed = false)
+                            val heldMs = event.eventTime - event.downTime
+                            if (heldMs >= ViewConfiguration.getLongPressTimeout()) {
+                                card.performLongClick()
+                            } else if (isTouchOnOriginSuffix(event.x, event.y)) {
+                                v.playSoundEffect(SoundEffectConstants.CLICK)
+                                val url = currentOriginUrl
+                                if (url.isNotBlank()) {
+                                    onOpenPageUrl(url)
+                                }
+                            }
+                            true
+                        } else {
+                            false
+                        }
+                    }
+                    MotionEvent.ACTION_CANCEL -> {
+                        if (trackingSuffixTap) {
+                            trackingSuffixTap = false
+                            renderSuffixSpan(pressed = false)
+                        }
+                        false
+                    }
+                    else -> trackingSuffixTap
+                }
+            }
+        }
+
+        private fun applyFormattedTitle(availWidth: Int) {
+            lastFormattedWidth = availWidth
+            if (currentOriginUrl.isBlank()) {
+                suffixVisibleStart = -1
+                currentRenderedPrefix = currentBaseTitle
+                tvTitle.maxLines = 2
+                tvTitle.ellipsize = TextUtils.TruncateAt.END
+                tvTitle.text = currentBaseTitle
+                return
+            }
+
+            val measureW = (availWidth - dp(2)).coerceAtLeast(dp(80))
+            val fullCandidate = buildSuffixSpannable(currentBaseTitle, pressed = false)
+            if (measureTitleLines(fullCandidate, measureW) <= 2) {
+                currentRenderedPrefix = currentBaseTitle
+                suffixVisibleStart = currentBaseTitle.length + 2
+                tvTitle.ellipsize = null
+                tvTitle.maxLines = 2
+                tvTitle.text = fullCandidate
+                return
+            }
+
+            var lo = 1
+            var hi = currentBaseTitle.length
+            var best = 1
+            while (lo <= hi) {
+                val mid = (lo + hi) ushr 1
+                val prefix = currentBaseTitle.substring(0, mid).trimEnd() + "…"
+                val candidate = buildSuffixSpannable(prefix, pressed = false)
+                if (measureTitleLines(candidate, measureW) <= 2) {
+                    best = mid
+                    lo = mid + 1
+                } else {
+                    hi = mid - 1
+                }
+            }
+            val finalPrefix = currentBaseTitle.substring(0, best).trimEnd() + "…"
+            currentRenderedPrefix = finalPrefix
+            suffixVisibleStart = finalPrefix.length + 2
+            tvTitle.ellipsize = null
+            tvTitle.maxLines = 2
+            tvTitle.text = buildSuffixSpannable(finalPrefix, pressed = false)
+        }
+
+        private fun renderSuffixSpan(pressed: Boolean) {
+            if (currentOriginUrl.isBlank() || suffixVisibleStart < 0) return
+            tvTitle.text = buildSuffixSpannable(currentRenderedPrefix, pressed = pressed)
+        }
+
+        private fun buildSuffixSpannable(prefix: String, pressed: Boolean): SpannableStringBuilder {
+            // U+2060 WORD JOINER + U+00A0 NBSP keeps "来源 ›" atomic so it never breaks across lines
+            val suffix = "  来\u2060源\u00A0›"
+            val sb = SpannableStringBuilder(prefix)
+            val start = sb.length
+            sb.append(suffix)
+            val end = sb.length
+            val color = Color.parseColor(if (pressed) "#0F7A47" else "#18B368")
+            sb.setSpan(ForegroundColorSpan(color), start, end, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+            sb.setSpan(AbsoluteSizeSpan(13, true), start, end, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+            return sb
+        }
+
+        private fun measureTitleLines(cs: CharSequence, widthPx: Int): Int {
+            return StaticLayout.Builder.obtain(cs, 0, cs.length, tvTitle.paint, widthPx)
+                .setIncludePad(tvTitle.includeFontPadding)
+                .setLineSpacing(tvTitle.lineSpacingExtra, tvTitle.lineSpacingMultiplier)
+                .build()
+                .lineCount
+        }
+
+        private fun isTouchOnOriginSuffix(x: Float, y: Float): Boolean {
+            if (currentOriginUrl.isBlank() || suffixVisibleStart < 0) return false
+            val layout = tvTitle.layout ?: return false
+            val textLen = tvTitle.text?.length ?: return false
+            if (suffixVisibleStart >= textLen) return false
+            val line = layout.getLineForOffset(suffixVisibleStart)
+            val lx = x - tvTitle.totalPaddingLeft + tvTitle.scrollX
+            val ly = y - tvTitle.totalPaddingTop + tvTitle.scrollY
+            val top = layout.getLineTop(line) - dp(10)
+            val bottom = layout.getLineBottom(line) + dp(10)
+            if (ly < top || ly > bottom) return false
+            val startX = layout.getPrimaryHorizontal(suffixVisibleStart) - dp(10)
+            val endX = layout.getLineRight(line) + dp(16)
+            return lx in startX..endX
         }
 
         fun bind(task: DownloadTask) {
-            tvTitle.text = "[${task.resolutionLabel}] ${task.title}"
-            progressBar.progress = task.progressPercent
+            val baseTitle = "[${task.resolutionLabel}] ${task.title}"
             val originUrl = task.effectivePageUrl
-            if (originUrl.isNotBlank()) {
-                btnOpenOrigin.visibility = View.VISIBLE
-                btnOpenOrigin.setOnClickListener {
-                    onOpenPageUrl(originUrl)
-                }
-            } else {
-                btnOpenOrigin.visibility = View.GONE
-                btnOpenOrigin.setOnClickListener(null)
+            val targetW = tvTitle.width.takeIf { it > 0 } ?: expectedCardTitleWidth()
+            if (baseTitle != currentBaseTitle || originUrl != currentOriginUrl || targetW != lastFormattedWidth) {
+                currentBaseTitle = baseTitle
+                currentOriginUrl = originUrl
+                applyFormattedTitle(targetW)
+            }
+            progressBar.progress = task.progressPercent
+
+            card.isLongClickable = true
+            card.setOnLongClickListener {
+                BrowserSheets.showDownloadTaskActionsPopover(
+                    context = context,
+                    anchorView = tvTitle,
+                    taskTitle = task.title,
+                    originUrl = originUrl,
+                    onOpenOrigin = {
+                        if (originUrl.isNotBlank()) onOpenPageUrl(originUrl)
+                    },
+                    onDeleteWithFile = {
+                        DownloadService.cancel(context, task.id)
+                    },
+                    onRemoveRecordOnly = {
+                        DownloadRepository.removeTask(task.id, deleteFile = false)
+                    }
+                )
+                true
             }
 
             when (task.status) {
@@ -276,6 +435,7 @@ class DownloadsViewController(
                     btnPrimary.text = "暂停"
                     btnPrimary.setOnClickListener { DownloadService.pause(context, task.id) }
                     card.setOnClickListener(null)
+                    card.isClickable = false
                 }
                 TaskStatus.PAUSED -> {
                     val segStr = if (task.totalSegments > 0) "${task.completedSegments}/${task.totalSegments}片 · " else ""
@@ -284,6 +444,7 @@ class DownloadsViewController(
                     btnPrimary.text = "继续"
                     btnPrimary.setOnClickListener { DownloadService.enqueueAndStart(context, task) }
                     card.setOnClickListener(null)
+                    card.isClickable = false
                 }
                 TaskStatus.FAILED -> {
                     val hasProgress = task.completedSegments > 0 || task.downloadedBytes > 0L
@@ -302,6 +463,7 @@ class DownloadsViewController(
                     tvStatus.setTextColor(Color.parseColor("#D9383A"))
                     btnPrimary.setOnClickListener { DownloadService.enqueueAndStart(context, task) }
                     card.setOnClickListener(null)
+                    card.isClickable = false
                 }
                 TaskStatus.COMPLETED -> {
                     val f = File(task.targetPath)
@@ -347,52 +509,6 @@ class DownloadsViewController(
                 setColor(Color.parseColor(bgHex))
                 cornerRadius = dp(8).toFloat()
             }
-        }
-    }
-
-    private fun createOpenOriginArrowDrawable(color: Int): Drawable {
-        val density = context.resources.displayMetrics.density
-        fun dpF(v: Float) = v * density
-        return object : Drawable() {
-            private val stroke = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-                style = Paint.Style.STROKE
-                strokeWidth = dpF(1.65f)
-                strokeCap = Paint.Cap.ROUND
-                strokeJoin = Paint.Join.ROUND
-                this.color = color
-            }
-            private val path = Path()
-
-            override fun getIntrinsicWidth(): Int = (16 * density).toInt()
-            override fun getIntrinsicHeight(): Int = (16 * density).toInt()
-
-            override fun draw(canvas: Canvas) {
-                val cx = bounds.exactCenterX()
-                val cy = bounds.exactCenterY()
-                // Crisp north-east external link arrow (↗)
-                val x0 = cx - dpF(3.6f)
-                val y0 = cy + dpF(3.6f)
-                val x1 = cx + dpF(3.6f)
-                val y1 = cy - dpF(3.6f)
-                canvas.drawLine(x0, y0, x1, y1, stroke)
-
-                path.reset()
-                path.moveTo(x1 - dpF(4.4f), y1)
-                path.lineTo(x1, y1)
-                path.lineTo(x1, y1 + dpF(4.4f))
-                canvas.drawPath(path, stroke)
-            }
-
-            override fun setAlpha(alpha: Int) {
-                stroke.alpha = alpha
-            }
-
-            override fun setColorFilter(colorFilter: ColorFilter?) {
-                stroke.colorFilter = colorFilter
-            }
-
-            @Deprecated("Deprecated in Java")
-            override fun getOpacity(): Int = PixelFormat.TRANSLUCENT
         }
     }
 

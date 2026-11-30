@@ -2,6 +2,8 @@ package com.jinbit.fastvideo.ui
 
 import android.annotation.SuppressLint
 import android.app.Dialog
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.Context
 import android.content.res.ColorStateList
 import android.graphics.Canvas
@@ -1940,6 +1942,122 @@ object BrowserSheets {
                         onDelete()
                         sub.dismiss()
                     }
+                }
+            })
+            outer
+        }
+    }
+
+    fun showDownloadTaskActionsPopover(
+        context: Context,
+        anchorView: View,
+        taskTitle: String,
+        originUrl: String,
+        onOpenOrigin: () -> Unit,
+        onDeleteWithFile: () -> Unit,
+        onRemoveRecordOnly: () -> Unit
+    ) {
+        openPopoverSession(context, anchorView, initialWidthDp = 296) { session ->
+            val outer = LinearLayout(context).apply {
+                orientation = LinearLayout.VERTICAL
+                setPadding(0, 0, 0, dp(8, context))
+            }
+            outer.addView(buildPopoverHeader(context, session, title = taskTitle))
+            outer.addView(View(context).apply {
+                setBackgroundColor(Color.parseColor("#F1F4F8"))
+            }, LinearLayout.LayoutParams(MATCH_PARENT, dp(1, context)).apply {
+                bottomMargin = dp(4, context)
+            })
+
+            fun itemRow(
+                icon: SheetIconKind,
+                tint: String,
+                bg: String,
+                label: String,
+                danger: Boolean = false,
+                onClick: () -> Unit
+            ): View {
+                return LinearLayout(context).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    gravity = Gravity.CENTER_VERTICAL
+                    setPadding(dp(14, context), dp(10, context), dp(14, context), dp(10, context))
+                    isClickable = true
+                    isFocusable = true
+                    val outVal = TypedValue()
+                    if (context.theme.resolveAttribute(android.R.attr.selectableItemBackground, outVal, true)) {
+                        setBackgroundResource(outVal.resourceId)
+                    }
+                    setOnClickListener { onClick() }
+                    addView(buildIconBadge(context, icon, tint, bg, sizeDp = 32))
+                    addView(TextView(context).apply {
+                        text = label
+                        setTextColor(Color.parseColor(if (danger) "#E11D48" else "#1A1D1F"))
+                        setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.8f)
+                        typeface = Typeface.DEFAULT_BOLD
+                        setPadding(dp(11, context), 0, 0, 0)
+                    }, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
+                }
+            }
+
+            if (originUrl.isNotBlank()) {
+                outer.addView(itemRow(SheetIconKind.HOME_TAB, "#18B368", "#E6F8EE", "打开来源网页") {
+                    session.dismiss()
+                    onOpenOrigin()
+                })
+                outer.addView(itemRow(SheetIconKind.BOOKMARKS, "#2563EB", "#DBEAFE", "复制来源链接") {
+                    val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                    cm?.setPrimaryClip(ClipData.newPlainText("FastVideo Source URL", originUrl))
+                    Toast.makeText(context, "已复制来源链接", Toast.LENGTH_SHORT).show()
+                    session.dismiss()
+                })
+            }
+
+            outer.addView(itemRow(SheetIconKind.DELETE_TRASH, "#E11D48", "#FFE4E6", "删除下载项", danger = true) {
+                session.push(324) { sub ->
+                    val subOuter = LinearLayout(context).apply {
+                        orientation = LinearLayout.VERTICAL
+                        setPadding(0, 0, 0, dp(12, context))
+                    }
+                    subOuter.addView(buildPopoverHeader(context, sub, title = "删除下载项"))
+                    subOuter.addView(View(context).apply {
+                        setBackgroundColor(Color.parseColor("#F1F4F8"))
+                    }, LinearLayout.LayoutParams(MATCH_PARENT, dp(1, context)))
+                    val body = LinearLayout(context).apply {
+                        orientation = LinearLayout.VERTICAL
+                        setPadding(dp(14, context), dp(12, context), dp(14, context), 0)
+                    }
+                    body.addView(TextView(context).apply {
+                        text = "要同时删除手机存储中的视频文件吗？\n$taskTitle"
+                        setTextColor(Color.parseColor("#334155"))
+                        setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.4f)
+                    })
+                    body.addView(
+                        buildPillButton(context, "连文件一起删", bgHex = "#EF4444", textHex = "#FFFFFF") {
+                            onDeleteWithFile()
+                            sub.dismiss()
+                        },
+                        LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = dp(14, context) }
+                    )
+                    val secondRow = LinearLayout(context).apply {
+                        orientation = LinearLayout.HORIZONTAL
+                        setPadding(0, dp(8, context), 0, 0)
+                    }
+                    secondRow.addView(
+                        buildPillButton(context, "仅移除记录", bgHex = "#EEF2F6", textHex = "#334155") {
+                            onRemoveRecordOnly()
+                            sub.dismiss()
+                        },
+                        LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f).apply { rightMargin = dp(8, context) }
+                    )
+                    secondRow.addView(
+                        buildPillButton(context, "取消", bgHex = "#F8FAFC", textHex = "#64748B") {
+                            sub.pop()
+                        },
+                        LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f)
+                    )
+                    body.addView(secondRow, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
+                    subOuter.addView(body)
+                    subOuter
                 }
             })
             outer
