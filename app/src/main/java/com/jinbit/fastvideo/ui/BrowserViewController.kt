@@ -52,6 +52,7 @@ import android.widget.ProgressBar
 import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
+import androidx.annotation.Keep
 import androidx.swiperefreshlayout.widget.SwipeRefreshLayout
 import kotlin.math.abs
 import com.jinbit.fastvideo.download.DownloadRepository
@@ -66,6 +67,48 @@ class BrowserViewController(
     private val context: Context,
     private val onDownloadEnqueued: () -> Unit
 ) {
+    companion object {
+        private val DIRECT_VIDEO_EXT_REGEX = Regex("\\.(mp4|mkv|webm|mov)(\\?.*)?$")
+    }
+
+    @Keep
+    private inner class FastVideoJsBridge(
+        private val sniffer: HlsSniffer,
+        private val tabProvider: () -> TabSession
+    ) {
+        @JavascriptInterface
+        fun onMediaDetected(mediaUrl: String?, pageUrl: String?, pageTitle: String?) {
+            if (mediaUrl.isNullOrBlank()) return
+            sniffer.inspectCandidateUrl(
+                candidateUrl = mediaUrl,
+                pageUrl = pageUrl.orEmpty(),
+                pageTitle = pageTitle,
+                requestHeaders = null
+            )
+        }
+
+        @JavascriptInterface
+        fun onPageMeta(pageUrl: String?, pageTitle: String?, thumbUrl: String?, cctvGuid: String?) {
+            val tabRef = tabProvider()
+            val u = pageUrl.orEmpty()
+            if (u.isNotBlank()) {
+                mainHandler.post {
+                    if (u != tabRef.currentUrl) {
+                        tabRef.currentUrl = u
+                        sniffer.onPageReset(u)
+                        if (currentTab()?.id == tabRef.id && !urlInput.hasFocus()) {
+                            urlInput.setText(u)
+                        }
+                    }
+                }
+            }
+            sniffer.updatePageMetadata(u, pageTitle, thumbUrl)
+            if (!cctvGuid.isNullOrBlank()) {
+                sniffer.inspectCctvPid(cctvGuid, u, pageTitle)
+            }
+        }
+    }
+
     private inner class TabSession(
         val id: Int,
         val webView: WebView,
@@ -693,38 +736,7 @@ class BrowserViewController(
             userAgentString = HttpClients.DEFAULT_UA
         }
 
-        wv.addJavascriptInterface(object {
-            @JavascriptInterface
-            fun onMediaDetected(mediaUrl: String?, pageUrl: String?, pageTitle: String?) {
-                if (mediaUrl.isNullOrBlank()) return
-                sniffer.inspectCandidateUrl(
-                    candidateUrl = mediaUrl,
-                    pageUrl = pageUrl.orEmpty(),
-                    pageTitle = pageTitle,
-                    requestHeaders = null
-                )
-            }
-
-            @JavascriptInterface
-            fun onPageMeta(pageUrl: String?, pageTitle: String?, thumbUrl: String?, cctvGuid: String?) {
-                val u = pageUrl.orEmpty()
-                if (u.isNotBlank()) {
-                    mainHandler.post {
-                        if (u != tabRef.currentUrl) {
-                            tabRef.currentUrl = u
-                            sniffer.onPageReset(u)
-                            if (currentTab()?.id == tabRef.id && !urlInput.hasFocus()) {
-                                urlInput.setText(u)
-                            }
-                        }
-                    }
-                }
-                sniffer.updatePageMetadata(u, pageTitle, thumbUrl)
-                if (!cctvGuid.isNullOrBlank()) {
-                    sniffer.inspectCctvPid(cctvGuid, u, pageTitle)
-                }
-            }
-        }, "FastVideoBridge")
+        wv.addJavascriptInterface(FastVideoJsBridge(sniffer) { tabRef }, "FastVideoBridge")
 
         wv.webViewClient = object : WebViewClient() {
             override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean {
@@ -736,14 +748,17 @@ class BrowserViewController(
             }
 
             override fun shouldInterceptRequest(view: WebView, request: WebResourceRequest): WebResourceResponse? {
-                val reqUrl = request.url?.toString().orEmpty()
-                if (AdBlocker.isAdUrl(reqUrl)) {
+                val uri = request.url
+                val reqUrl = uri?.toString().orEmpty()
+                if (AdBlocker.isAdUri(uri, reqUrl)) {
                     return AdBlocker.emptyResponse(reqUrl)
                 }
                 val lower = reqUrl.lowercase()
+                val looksLikeDirectVideo = (lower.contains(".mp4") || lower.contains(".mkv") ||
+                    lower.contains(".webm") || lower.contains(".mov")) &&
+                    DIRECT_VIDEO_EXT_REGEX.containsMatchIn(lower)
                 if (lower.contains("gethttpvideoinfo.do") ||
-                    (!lower.contains("/preview.mp4") &&
-                        (lower.contains(".m3u8") || Regex("\\.(mp4|mkv|webm|mov)(\\?.*)?$").containsMatchIn(lower)))
+                    (!lower.contains("/preview.mp4") && (lower.contains(".m3u8") || looksLikeDirectVideo))
                 ) {
                     sniffer.inspectCandidateUrl(
                         candidateUrl = reqUrl,

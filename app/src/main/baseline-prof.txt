@@ -1,0 +1,16 @@
+HSPLcom/jinbit/fastvideo/FastVideoApp;->**(...)**
+HSPLcom/jinbit/fastvideo/ui/MainActivity;->**(...)**
+HSPLcom/jinbit/fastvideo/ui/BrowserViewController;->**(...)**
+HSPLcom/jinbit/fastvideo/ui/DownloadsViewController;->**(...)**
+HSPLcom/jinbit/fastvideo/ui/VideosViewController;->**(...)**
+HSPLcom/jinbit/fastvideo/ui/PlayerActivity;->**(...)**
+HSPLcom/jinbit/fastvideo/download/DownloadRepository;->**(...)**
+HSPLcom/jinbit/fastvideo/download/DownloadService;->**(...)**
+HSPLcom/jinbit/fastvideo/download/HlsMuxDownloader;->**(...)**
+HSPLcom/jinbit/fastvideo/download/HlsMuxDownloader$*;->**(...)**
+HSPLcom/jinbit/fastvideo/net/MpegTsSanitizer;->**(...)**
+HSPLcom/jinbit/fastvideo/net/StreamingMediaSupport;->**(...)**
+HSPLcom/jinbit/fastvideo/sniffer/AdBlocker;->**(...)**
+HSPLcom/jinbit/fastvideo/sniffer/HlsSniffer;->**(...)**
+HSPLcom/jinbit/fastvideo/model/LocalVideoScanner;->**(...)**
+HSPLcom/jinbit/fastvideo/model/StoragePaths;->**(...)**

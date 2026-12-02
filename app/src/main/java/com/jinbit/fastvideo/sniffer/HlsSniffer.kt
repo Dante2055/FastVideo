@@ -92,7 +92,7 @@ class HlsSniffer(
      */
     fun inspectCctvPid(pid: String, pageUrl: String, pageTitle: String?) {
         val cleanPid = pid.trim().lowercase()
-        if (!Regex("^[0-9a-f]{32}$").matches(cleanPid)) return
+        if (!HEX32_REGEX.matches(cleanPid)) return
         if (!seenCctvPids.add(cleanPid)) return
 
         val effPageUrl = pageUrl.ifBlank { activePageUrl }
@@ -117,7 +117,7 @@ class HlsSniffer(
 
         // 1. Intercept CCTV getHttpVideoInfo.do?pid=<32hex> directly!
         if (lower.contains("gethttpvideoinfo.do")) {
-            val pid = Regex("[?&]pid=([0-9a-fA-F]{32})").find(candidateUrl)?.groupValues?.get(1)
+            val pid = CCTV_PID_QUERY_REGEX.find(candidateUrl)?.groupValues?.get(1)
             if (!pid.isNullOrBlank()) {
                 inspectCctvPid(pid, pageUrl, pageTitle)
             }
@@ -125,14 +125,14 @@ class HlsSniffer(
         }
 
         // 2. Intercept CCTV scrambled HLS (/asp/h5e/hls/, /asp/enc/hls/, /asp/enc2/hls/, /asp/hlsaudio/) -> convert to clean unencrypted PID!
-        val cctvGuidMatch = Regex("/asp/(?:h5e|enc|enc2|hlsaudio|hls)/(?:hls/)?(?:main|\\d+)/[^?#]*/([0-9a-fA-F]{32})/").find(candidateUrl)
+        val cctvGuidMatch = CCTV_SCRAMBLED_PATH_REGEX.find(candidateUrl)
         if (cctvGuidMatch != null) {
             inspectCctvPid(cctvGuidMatch.groupValues[1], pageUrl, pageTitle)
             return
         }
 
         val isM3u8 = lower.contains(".m3u8")
-        val isDirectVideo = !isM3u8 && Regex("\\.(mp4|mkv|webm|mov)(\\?.*)?$").containsMatchIn(lower)
+        val isDirectVideo = !isM3u8 && DIRECT_VIDEO_REGEX.containsMatchIn(lower)
         if (!isM3u8 && !isDirectVideo) return
 
         if (lower.contains("/preview.mp4") || (lower.contains("preview") && lower.endsWith(".mp4") && lower.contains("thumb"))) {
@@ -175,7 +175,7 @@ class HlsSniffer(
 
         val hlsUrl = obj.optString("hls_url")
         // Extract subpath like 0303000a/3/default/<pid> from hls_url
-        val subPath = Regex("/asp/hls/main/([^?]+?)/main\\.m3u8").find(hlsUrl)?.groupValues?.get(1)
+        val subPath = CCTV_HLS_SUBPATH_REGEX.find(hlsUrl)?.groupValues?.get(1)
             ?: "0303000a/3/default/$pid"
 
         // Standard unencrypted CNTV CDN hosts (verified clean H.264 + AAC, zero WASM scrambling)
@@ -490,8 +490,7 @@ class HlsSniffer(
 
     private fun isAudioOnlyPlaylistUrl(url: String): Boolean {
         val clean = url.substringBefore('?')
-        return Regex("/(mp4a|audio|aac|opus|ac3|ec3)/|[_\\-]audio\\.m3u8$", RegexOption.IGNORE_CASE)
-            .containsMatchIn(clean)
+        return AUDIO_PLAYLIST_URL_REGEX.containsMatchIn(clean)
     }
 
     private fun isAudioOnlyMediaPlaylist(playlistUrl: String, text: String): Boolean {
@@ -502,13 +501,13 @@ class HlsSniffer(
             val line = raw.trim()
             if (line.isEmpty()) continue
             if (line.startsWith("#EXT-X-MAP:")) {
-                val uri = Regex("URI=\"([^\"]+)\"").find(line)?.groupValues?.get(1).orEmpty()
-                if (isAudioOnlyPlaylistUrl(uri) || Regex("\\.(m4a|aac|mp3|opus|ac3|ec3|cmfa)(\\?|$)", RegexOption.IGNORE_CASE).containsMatchIn(uri)) {
+                val uri = ATTR_URI_REGEX.find(line)?.groupValues?.get(1).orEmpty()
+                if (isAudioOnlyPlaylistUrl(uri) || AUDIO_SEGMENT_EXT_REGEX.containsMatchIn(uri)) {
                     return true
                 }
             } else if (!line.startsWith("#")) {
                 sawMediaSegment = true
-                if (isAudioOnlyPlaylistUrl(line) || Regex("\\.(m4a|aac|mp3|opus|ac3|ec3|cmfa)(\\?|$)", RegexOption.IGNORE_CASE).containsMatchIn(line)) {
+                if (isAudioOnlyPlaylistUrl(line) || AUDIO_SEGMENT_EXT_REGEX.containsMatchIn(line)) {
                     return true
                 }
                 break
@@ -550,14 +549,14 @@ class HlsSniffer(
         for (line in lines) {
             if (!line.startsWith("#EXT-X-MEDIA:")) continue
             val attrs = line.removePrefix("#EXT-X-MEDIA:")
-            if (!Regex("TYPE=\"?AUDIO\"?", RegexOption.IGNORE_CASE).containsMatchIn(attrs)) continue
-            val uriAttr = Regex("URI=\"([^\"]+)\"").find(attrs)?.groupValues?.get(1) ?: continue
+            if (!ATTR_TYPE_AUDIO_REGEX.containsMatchIn(attrs)) continue
+            val uriAttr = ATTR_URI_REGEX.find(attrs)?.groupValues?.get(1) ?: continue
             if (uriAttr.isBlank()) continue
-            val groupId = Regex("GROUP-ID=\"([^\"]+)\"").find(attrs)?.groupValues?.get(1).orEmpty()
-            val isDef = Regex("DEFAULT=\"?YES\"?", RegexOption.IGNORE_CASE).containsMatchIn(attrs)
+            val groupId = ATTR_GROUP_ID_REGEX.find(attrs)?.groupValues?.get(1).orEmpty()
+            val isDef = ATTR_DEFAULT_YES_REGEX.containsMatchIn(attrs)
             val resolvedAudio = resolveUrl(masterUrl, uriAttr)
-            val bwHint = Regex("(\\d{4,7})").find(groupId)?.groupValues?.get(1)?.toLongOrNull()
-                ?: Regex("/(\\d{4,7})/").find(uriAttr)?.groupValues?.get(1)?.toLongOrNull()
+            val bwHint = DIGITS_4_7_REGEX.find(groupId)?.groupValues?.get(1)?.toLongOrNull()
+                ?: SLASH_DIGITS_4_7_REGEX.find(uriAttr)?.groupValues?.get(1)?.toLongOrNull()
                 ?: 0L
             audioRenditions.add(AudioRendition(groupId, resolvedAudio, isDef, bwHint))
         }
@@ -579,15 +578,15 @@ class HlsSniffer(
             val line = lines[i]
             if (line.startsWith("#EXT-X-STREAM-INF:")) {
                 val attrs = line.removePrefix("#EXT-X-STREAM-INF:")
-                val bw = Regex("AVERAGE-BANDWIDTH=(\\d+)").find(attrs)?.groupValues?.get(1)?.toLongOrNull()
-                    ?: Regex("BANDWIDTH=(\\d+)").find(attrs)?.groupValues?.get(1)?.toLongOrNull()
+                val bw = ATTR_AVG_BANDWIDTH_REGEX.find(attrs)?.groupValues?.get(1)?.toLongOrNull()
+                    ?: ATTR_BANDWIDTH_REGEX.find(attrs)?.groupValues?.get(1)?.toLongOrNull()
                     ?: 0L
-                val resMatch = Regex("RESOLUTION=(\\d+)x(\\d+)").find(attrs)
+                val resMatch = ATTR_RESOLUTION_REGEX.find(attrs)
                 val w = resMatch?.groupValues?.get(1)?.toIntOrNull() ?: 0
                 val h = resMatch?.groupValues?.get(2)?.toIntOrNull() ?: 0
-                val nameAttr = Regex("NAME=\"([^\"]+)\"").find(attrs)?.groupValues?.get(1)
-                val codecsAttr = Regex("CODECS=\"([^\"]+)\"").find(attrs)?.groupValues?.get(1).orEmpty()
-                val audioGroupAttr = Regex("AUDIO=\"([^\"]+)\"").find(attrs)?.groupValues?.get(1)
+                val nameAttr = ATTR_NAME_REGEX.find(attrs)?.groupValues?.get(1)
+                val codecsAttr = ATTR_CODECS_REGEX.find(attrs)?.groupValues?.get(1).orEmpty()
+                val audioGroupAttr = ATTR_AUDIO_REGEX.find(attrs)?.groupValues?.get(1)
 
                 var nextIdx = i + 1
                 while (nextIdx < lines.size && (lines[nextIdx].isEmpty() || lines[nextIdx].startsWith("#"))) {
@@ -596,7 +595,7 @@ class HlsSniffer(
                 if (nextIdx < lines.size) {
                     val childUrl = resolveUrl(masterUrl, lines[nextIdx])
                     val hasVideoCodec = codecsAttr.isBlank() ||
-                        Regex("avc1|hev1|hvc1|vp09|vp8|av01|mp4v", RegexOption.IGNORE_CASE).containsMatchIn(codecsAttr)
+                        VIDEO_CODECS_REGEX.containsMatchIn(codecsAttr)
                     val isAudioOnlyStreamInf = (w == 0 && h == 0 && !hasVideoCodec) || isAudioOnlyPlaylistUrl(childUrl)
 
                     if (isAudioOnlyStreamInf) {
@@ -617,7 +616,7 @@ class HlsSniffer(
                         }
                         val pairedAudio = when {
                             !audioGroupAttr.isNullOrBlank() -> audioByGroup[audioGroupAttr]?.firstOrNull()?.url ?: bestOverallAudioUrl
-                            bestOverallAudioUrl != null && !Regex("mp4a|ac-3|ec-3|opus", RegexOption.IGNORE_CASE).containsMatchIn(codecsAttr) -> bestOverallAudioUrl
+                            bestOverallAudioUrl != null && !AUDIO_CODECS_REGEX.containsMatchIn(codecsAttr) -> bestOverallAudioUrl
                             else -> null
                         }
                         rawItems.add(RawItem(baseLabel, heightVal, bw, childUrl, pairedAudio))
@@ -910,19 +909,11 @@ class HlsSniffer(
 
     private fun cleanWebTitle(raw: String?): String {
         if (raw.isNullOrBlank()) return ""
-        return raw
-            .replace(
-                Regex(
-                    "\\s*[_\\-|–—]\\s*([A-Za-z0-9-]+\\.(ws|tv|com|net|org|me|cc)|央视网|CCTV节目官网|哔哩哔哩|bilibili|YouTube|在线观看|在线播放|高清|免费).*$",
-                    RegexOption.IGNORE_CASE
-                ),
-                ""
-            )
-            .trim()
+        return raw.replace(WEB_TITLE_SUFFIX_REGEX, "").trim()
     }
 
     private fun inferHeightFromUrl(url: String): Int {
-        val m = Regex("(?<!\\d)(2160|1440|1080|720|540|480|360|270|240)[pP]?(?!\\d)").find(url)
+        val m = URL_HEIGHT_REGEX.find(url)
         return m?.groupValues?.get(1)?.toIntOrNull() ?: 0
     }
 
@@ -940,6 +931,33 @@ class HlsSniffer(
     }
 
     companion object {
+        private val HEX32_REGEX = Regex("^[0-9a-f]{32}$")
+        private val CCTV_PID_QUERY_REGEX = Regex("[?&]pid=([0-9a-fA-F]{32})")
+        private val CCTV_SCRAMBLED_PATH_REGEX = Regex("/asp/(?:h5e|enc|enc2|hlsaudio|hls)/(?:hls/)?(?:main|\\d+)/[^?#]*/([0-9a-fA-F]{32})/")
+        private val DIRECT_VIDEO_REGEX = Regex("\\.(mp4|mkv|webm|mov)(\\?.*)?$")
+        private val CCTV_HLS_SUBPATH_REGEX = Regex("/asp/hls/main/([^?]+?)/main\\.m3u8")
+        private val AUDIO_PLAYLIST_URL_REGEX = Regex("/(mp4a|audio|aac|opus|ac3|ec3)/|[_\\-]audio\\.m3u8$", RegexOption.IGNORE_CASE)
+        private val AUDIO_SEGMENT_EXT_REGEX = Regex("\\.(m4a|aac|mp3|opus|ac3|ec3|cmfa)(\\?|$)", RegexOption.IGNORE_CASE)
+        private val ATTR_TYPE_AUDIO_REGEX = Regex("TYPE=\"?AUDIO\"?", RegexOption.IGNORE_CASE)
+        private val ATTR_URI_REGEX = Regex("URI=\"([^\"]+)\"")
+        private val ATTR_GROUP_ID_REGEX = Regex("GROUP-ID=\"([^\"]+)\"")
+        private val ATTR_DEFAULT_YES_REGEX = Regex("DEFAULT=\"?YES\"?", RegexOption.IGNORE_CASE)
+        private val DIGITS_4_7_REGEX = Regex("(\\d{4,7})")
+        private val SLASH_DIGITS_4_7_REGEX = Regex("/(\\d{4,7})/")
+        private val ATTR_AVG_BANDWIDTH_REGEX = Regex("AVERAGE-BANDWIDTH=(\\d+)")
+        private val ATTR_BANDWIDTH_REGEX = Regex("BANDWIDTH=(\\d+)")
+        private val ATTR_RESOLUTION_REGEX = Regex("RESOLUTION=(\\d+)x(\\d+)")
+        private val ATTR_NAME_REGEX = Regex("NAME=\"([^\"]+)\"")
+        private val ATTR_CODECS_REGEX = Regex("CODECS=\"([^\"]+)\"")
+        private val ATTR_AUDIO_REGEX = Regex("AUDIO=\"([^\"]+)\"")
+        private val VIDEO_CODECS_REGEX = Regex("avc1|hev1|hvc1|vp09|vp8|av01|mp4v", RegexOption.IGNORE_CASE)
+        private val AUDIO_CODECS_REGEX = Regex("mp4a|ac-3|ec-3|opus", RegexOption.IGNORE_CASE)
+        private val WEB_TITLE_SUFFIX_REGEX = Regex(
+            "\\s*[_\\-|–—]\\s*([A-Za-z0-9-]+\\.(ws|tv|com|net|org|me|cc)|央视网|CCTV节目官网|哔哩哔哩|bilibili|YouTube|在线观看|在线播放|高清|免费).*$",
+            RegexOption.IGNORE_CASE
+        )
+        private val URL_HEIGHT_REGEX = Regex("(?<!\\d)(2160|1440|1080|720|540|480|360|270|240)[pP]?(?!\\d)")
+
         fun resolveUrl(baseUrl: String, ref: String): String {
             val trimmed = ref.trim()
             if (trimmed.startsWith("http://") || trimmed.startsWith("https://")) return trimmed

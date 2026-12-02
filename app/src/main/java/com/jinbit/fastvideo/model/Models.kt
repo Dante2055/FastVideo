@@ -123,6 +123,15 @@ data class CachedVideoMeta(
 )
 
 object StoragePaths {
+    private val ILLEGAL_FILENAME_CHARS_REGEX = Regex("[\\\\/:*?\"<>|\\r\\n\\t]")
+    private val MULTI_SPACE_REGEX = Regex("\\s+")
+    private val EPISODE_CODE_REGEX = Regex("^([A-Za-z]{2,6}-\\d{2,5})")
+    private val RES_SUFFIX_DOT_REGEX = Regex("_\\d{3,4}P\\.", RegexOption.IGNORE_CASE)
+    private val RES_TIER_NAME_REGEX = Regex(
+        "(?:^|[\\[_\\-\\s])(4K|2K|2160P|1440P|1080P|720P|540P|480P|360P)(?:$|[\\]_\\-\\s])",
+        RegexOption.IGNORE_CASE
+    )
+
     fun fastVideoDir(): File {
         val dir = File(
             Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS),
@@ -143,8 +152,8 @@ object StoragePaths {
 
     fun sanitizeFileName(raw: String): String {
         val cleaned = raw
-            .replace(Regex("[\\\\/:*?\"<>|\\r\\n\\t]"), "_")
-            .replace(Regex("\\s+"), " ")
+            .replace(ILLEGAL_FILENAME_CHARS_REGEX, "_")
+            .replace(MULTI_SPACE_REGEX, " ")
             .trim()
             .trim('.')
         val capped = if (cleaned.length > 90) cleaned.substring(0, 90).trim() else cleaned
@@ -181,7 +190,7 @@ object StoragePaths {
             return plainMp4
         }
         // Check standard prefix ID (e.g., EP-01 / CLIP-102) if title starts with an episode/media code
-        val codeMatch = Regex("^([A-Za-z]{2,6}-\\d{2,5})").find(base)?.groupValues?.getOrNull(1)
+        val codeMatch = EPISODE_CODE_REGEX.find(base)?.groupValues?.getOrNull(1)
         if (!codeMatch.isNullOrBlank()) {
             val files = dir.listFiles() ?: return null
             for (f in files) {
@@ -190,7 +199,7 @@ object StoragePaths {
                 if (n.endsWith(".temp", true) || n.endsWith(".part", true)) continue
                 if (n.startsWith(codeMatch, ignoreCase = true)) {
                     if (n.contains("_${resolutionLabel}.", ignoreCase = true)) return f
-                    if (!n.contains(Regex("_\\d{3,4}P\\.", RegexOption.IGNORE_CASE)) && resolutionLabel == "1080P") {
+                    if (!n.contains(RES_SUFFIX_DOT_REGEX) && resolutionLabel == "1080P") {
                         return f
                     }
                 }
@@ -248,7 +257,7 @@ object StoragePaths {
     }
 
     fun guessResolutionFromName(nameWithoutExt: String): String {
-        val m = Regex("(?:^|[\\[_\\-\\s])(4K|2K|2160P|1440P|1080P|720P|540P|480P|360P)(?:$|[\\]_\\-\\s])", RegexOption.IGNORE_CASE)
+        val m = RES_TIER_NAME_REGEX
             .find(nameWithoutExt)
             ?.groupValues
             ?.getOrNull(1)

@@ -7,8 +7,12 @@ import java.io.ByteArrayInputStream
 object AdBlocker {
     var enabled: Boolean = true
 
+    private val EMPTY_BYTES = ByteArray(0)
+    private val EMPTY_JSON_BYTES = "{\"data\":[],\"models\":[]}".toByteArray(Charsets.UTF_8)
+    private val CORS_HEADERS = mapOf("Access-Control-Allow-Origin" to "*")
+
     // Never block real media / cover CDNs
-    private val SAFE_MEDIA_SUFFIXES = listOf(
+    private val SAFE_MEDIA_SUFFIXES = hashSetOf(
         "surrit.com",
         "nineyu.com",
         "fourhoi.com"
@@ -84,7 +88,7 @@ object AdBlocker {
         "illexamination."
     )
 
-    private val BLOCKED_SUFFIXES = listOf(
+    private val BLOCKED_SUFFIXES = hashSetOf(
         "sexad.net",
         "superchat.live",
         "irtyc.com",
@@ -156,25 +160,40 @@ object AdBlocker {
         "?iframeid="
     )
 
-    fun isAdUrl(url: String?): Boolean {
-        if (!enabled || url.isNullOrBlank()) return false
-        val lower = url.lowercase()
-        val host = try {
-            Uri.parse(url).host?.lowercase().orEmpty()
-        } catch (_: Exception) {
-            ""
+    private fun matchesDomainSuffix(host: String, suffixes: Set<String>): Boolean {
+        if (host in suffixes) return true
+        var dot = host.indexOf('.')
+        while (dot >= 0 && dot + 1 < host.length) {
+            if (host.substring(dot + 1) in suffixes) return true
+            dot = host.indexOf('.', dot + 1)
         }
-        if (host.isNotEmpty() && SAFE_MEDIA_SUFFIXES.any { host == it || host.endsWith(".$it") }) {
+        return false
+    }
+
+    fun isAdUri(uri: Uri?, rawUrl: String? = uri?.toString()): Boolean {
+        if (!enabled || rawUrl.isNullOrBlank()) return false
+        val host = uri?.host?.lowercase().orEmpty()
+        if (host.isNotEmpty() && matchesDomainSuffix(host, SAFE_MEDIA_SUFFIXES)) {
             return false
         }
+        if (host.isNotEmpty()) {
+            if ( matchesDomainSuffix(host, BLOCKED_SUFFIXES)) return true
+            if (BLOCKED_HOST_TOKENS.any { host.contains(it) }) return true
+        }
+        val lower = rawUrl.lowercase()
         if (BLOCKED_URL_KEYWORDS.any { lower.contains(it) }) return true
         // Rotating-domain AdCash anti-adblock popunder payload (/gd/<zoneId>?md=eyJ...)
-        if (lower.contains("/gd/") && lower.contains("?md=eyj")) return true
-        if (host.isEmpty()) return false
-        if (BLOCKED_HOST_TOKENS.any { host.contains(it) }) return true
-        return BLOCKED_SUFFIXES.any { suffix ->
-            host == suffix || host.endsWith(".$suffix")
+        return lower.contains("/gd/") && lower.contains("?md=eyj")
+    }
+
+    fun isAdUrl(url: String?): Boolean {
+        if (!enabled || url.isNullOrBlank()) return false
+        val parsed = try {
+            Uri.parse(url)
+        } catch (_: Exception) {
+            null
         }
+        return isAdUri(parsed, url)
     }
 
     fun shouldBlockNavigation(currentPageUrl: String?, targetUrl: String?): Boolean {
@@ -205,14 +224,13 @@ object AdBlocker {
     fun emptyResponse(url: String? = null): WebResourceResponse {
         val lower = url?.lowercase().orEmpty()
         if (lower.contains("/api/") || lower.endsWith(".json")) {
-            val jsonBytes = "{\"data\":[],\"models\":[]}".toByteArray(Charsets.UTF_8)
             return WebResourceResponse(
                 "application/json",
                 "utf-8",
                 200,
                 "OK",
-                mapOf("Access-Control-Allow-Origin" to "*"),
-                ByteArrayInputStream(jsonBytes)
+                CORS_HEADERS,
+                ByteArrayInputStream(EMPTY_JSON_BYTES)
             )
         }
         return WebResourceResponse(
@@ -220,8 +238,8 @@ object AdBlocker {
             "utf-8",
             204,
             "No Content",
-            mapOf("Access-Control-Allow-Origin" to "*"),
-            ByteArrayInputStream(ByteArray(0))
+            CORS_HEADERS,
+            ByteArrayInputStream(EMPTY_BYTES)
         )
     }
 }
