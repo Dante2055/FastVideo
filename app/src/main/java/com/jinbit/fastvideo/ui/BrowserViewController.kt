@@ -776,6 +776,9 @@ class BrowserViewController(
                     return
                 }
                 tabRef.connectWatchdog?.let { mainHandler.removeCallbacks(it) }
+                if ((u.startsWith("http://") || u.startsWith("https://")) && u != tabRef.currentUrl) {
+                    tabRef.currentTitle = ""
+                }
                 tabRef.pageStartedForLoad = true
                 tabRef.currentUrl = u
                 tabRef.isLoading = true

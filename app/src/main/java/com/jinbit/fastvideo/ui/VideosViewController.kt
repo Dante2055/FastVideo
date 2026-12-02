@@ -153,7 +153,7 @@ class VideosViewController(
                 applyFilterAndSort()
             }
         }
-        val btnRefresh = chipBtn("↻ 刷新") { reloadVideos() }
+        val btnRefresh = chipBtn("↻ 刷新") { reloadVideos(forceFullRescan = true) }
 
         titleRow.addView(
             titleCol,
@@ -430,7 +430,7 @@ class VideosViewController(
         }
     }
 
-    fun reloadVideos() {
+    fun reloadVideos(forceFullRescan: Boolean = false) {
         reloadJob?.cancel()
         hiddenFolders = DownloadRepository.getHiddenVideoFolders()
         tvHeaderTitle.text = resolveHeaderTitle()
@@ -447,20 +447,22 @@ class VideosViewController(
                 downloadedVideos = dl
                 applyFilterAndSort()
 
-                // Stage 2: Pre-warm full device folder list quietly on IO so clicking the filter button opens in 0ms
-                val (roots, full) = withContext(Dispatchers.IO) {
-                    val rts = LocalVideoScanner.discoverStorageRoots(context)
-                    val list = LocalVideoScanner.scanAllDeviceVideos(
-                        context = context,
-                        includeHiddenAndNomedia = DownloadRepository.isScanHiddenDirsEnabled(),
-                        durationFallback = durationCache
-                    )
-                    rts to list
+                // Stage 2: Pre-warm full device folder list once quietly on IO (avoid re-walking 256GB on every onResume!)
+                if (!hasScannedAllOnce || forceFullRescan) {
+                    val (roots, full) = withContext(Dispatchers.IO) {
+                        val rts = LocalVideoScanner.discoverStorageRoots(context)
+                        val list = LocalVideoScanner.scanAllDeviceVideos(
+                            context = context,
+                            includeHiddenAndNomedia = DownloadRepository.isScanHiddenDirsEnabled(),
+                            durationFallback = durationCache
+                        )
+                        rts to list
+                    }
+                    storageRoots = roots
+                    allDeviceVideos = full
+                    folderBuckets = LocalVideoScanner.groupVideosByFolder(full, roots)
+                    hasScannedAllOnce = true
                 }
-                storageRoots = roots
-                allDeviceVideos = full
-                folderBuckets = LocalVideoScanner.groupVideosByFolder(full, roots)
-                hasScannedAllOnce = true
             } else {
                 val (dl, roots, full) = withContext(Dispatchers.IO) {
                     val d = LocalVideoScanner.scanDownloadedVideos(durationCache)
@@ -641,11 +643,15 @@ class VideosViewController(
             scaleType = ImageView.ScaleType.CENTER_CROP
             setBackgroundColor(Color.parseColor("#1E2228"))
         }
+        private val resBadgeBg = GradientDrawable().apply {
+            cornerRadius = dp(4).toFloat()
+        }
         private val tvResBadge = TextView(context).apply {
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 9.6f)
             typeface = Typeface.DEFAULT_BOLD
             includeFontPadding = false
             setPadding(dp(5), dp(2), dp(5), dp(2))
+            background = resBadgeBg
             visibility = View.GONE
         }
         private val tvDurBadge = TextView(context).apply {
@@ -679,6 +685,7 @@ class VideosViewController(
             setPadding(dp(10), dp(6), dp(6), dp(6))
         }
         private var boundPath: String = ""
+        private var thumbJob: Job? = null
 
         init {
             val thumbWrap = FrameLayout(context).apply {
@@ -734,11 +741,13 @@ class VideosViewController(
                 ?: durationCache[boundPath]?.takeIf { it > 0L }
                 ?: item.durationMs
             val resLabel = cachedMeta?.resolution?.takeIf { it.isNotBlank() } ?: item.resolution
+            thumbJob?.cancel()
+            thumbJob = null
             if (cachedBmp != null && (cachedDur > 0L || cachedMeta != null)) {
                 ivThumb.setImageBitmap(cachedBmp)
             } else {
                 if (cachedBmp != null) ivThumb.setImageBitmap(cachedBmp) else ivThumb.setImageDrawable(null)
-                decodeThumbnailForView(item, boundPath) { bmp, durMs, decodedRes ->
+                thumbJob = decodeThumbnailForView(item, boundPath) { bmp, durMs, decodedRes ->
                     if (boundPath == item.file.absolutePath) {
                         if (bmp != null) ivThumb.setImageBitmap(bmp)
                         bindResolutionBadge(item.resolution.ifBlank { decodedRes })
@@ -773,18 +782,14 @@ class VideosViewController(
             }
             tvResBadge.text = res
             val strokePx = dp(1).coerceAtLeast(1)
-            val radiusPx = dp(4).toFloat()
-            val (textHex, fillHex, strokeHex) = when (res) {
-                "4K", "2K" -> Triple("#FFD166", "#CC0D1117", "#55FFD166")
-                "1080P" -> Triple("#38F29B", "#CC0B1411", "#5022E58A")
-                else -> Triple("#E6ECF2", "#C80E1318", "#36FFFFFF")
+            val (textColor, fillColor, strokeColor) = when (res) {
+                "4K", "2K" -> Triple(0xFFFFD166.toInt(), 0xCC0D1117.toInt(), 0x55FFD166)
+                "1080P" -> Triple(0xFF38F29B.toInt(), 0xCC0B1411.toInt(), 0x5022E58A)
+                else -> Triple(0xFFE6ECF2.toInt(), 0xC80E1318.toInt(), 0x36FFFFFF)
             }
-            tvResBadge.setTextColor(Color.parseColor(textHex))
-            tvResBadge.background = GradientDrawable().apply {
-                setColor(Color.parseColor(fillHex))
-                cornerRadius = radiusPx
-                setStroke(strokePx, Color.parseColor(strokeHex))
-            }
+            tvResBadge.setTextColor(textColor)
+            resBadgeBg.setColor(fillColor)
+            resBadgeBg.setStroke(strokePx, strokeColor)
             tvResBadge.visibility = View.VISIBLE
         }
     }
@@ -793,8 +798,8 @@ class VideosViewController(
         item: LocalVideoItem,
         path: String,
         onReady: (Bitmap?, Long, String) -> Unit
-    ) {
-        scope.launch {
+    ): Job {
+        return scope.launch {
             val (bmp, durMs, resLabel) = withContext(Dispatchers.IO) {
                 val thumbDir = File(context.cacheDir, "video_thumbs").apply { mkdirs() }
                 val cacheFile = File(thumbDir, "th_${path.hashCode()}_${item.sizeBytes}.jpg")
@@ -819,21 +824,27 @@ class VideosViewController(
                             var vh = mmr.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_HEIGHT)?.toIntOrNull() ?: 0
                             if (bitmap == null || vw <= 0 || vh <= 0) {
                                 val frameAt = if (dur > 20_000L) 10_000_000L else 1_000_000L
-                                val raw = mmr.getFrameAtTime(frameAt, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
-                                if (raw != null) {
-                                    if (vw <= 0 || vh <= 0) {
+                                val targetW = 320
+                                val targetH = if (vw > 0 && vh > 0) {
+                                    ((vh.toFloat() / vw) * targetW).toInt().coerceAtLeast(180)
+                                } else 180
+                                val scaled = if (vw > 0 && vh > 0) {
+                                    mmr.getScaledFrameAtTime(frameAt, MediaMetadataRetriever.OPTION_CLOSEST_SYNC, targetW, targetH)
+                                } else {
+                                    val raw = mmr.getFrameAtTime(frameAt, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
+                                    if (raw != null) {
                                         vw = raw.width
                                         vh = raw.height
-                                    }
-                                    if (bitmap == null) {
-                                        val targetW = 320
-                                        val targetH = ((raw.height.toFloat() / raw.width.coerceAtLeast(1)) * targetW)
-                                            .toInt()
-                                            .coerceAtLeast(180)
-                                        bitmap = Bitmap.createScaledBitmap(raw, targetW, targetH, true)
-                                        FileOutputStream(cacheFile).use { fos ->
-                                            bitmap!!.compress(Bitmap.CompressFormat.JPEG, 78, fos)
-                                        }
+                                        val h2 = ((vh.toFloat() / vw.coerceAtLeast(1)) * targetW).toInt().coerceAtLeast(180)
+                                        val s = Bitmap.createScaledBitmap(raw, targetW, h2, true)
+                                        if (s !== raw) raw.recycle()
+                                        s
+                                    } else null
+                                }
+                                if (scaled != null && bitmap == null) {
+                                    bitmap = scaled
+                                    FileOutputStream(cacheFile).use { fos ->
+                                        scaled.compress(Bitmap.CompressFormat.JPEG, 78, fos)
                                     }
                                 }
                             }

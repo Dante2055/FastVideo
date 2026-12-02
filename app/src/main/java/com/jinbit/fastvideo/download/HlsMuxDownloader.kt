@@ -2274,6 +2274,11 @@ object HlsMuxDownloader {
                         readyWaiters[idx] = null
                         batch.add(firstSeg)
 
+                        // Ensure initial muxer probe sees >= 2 segments even on ultra-short (0.5s) TS slices so AAC csd-0 is never missed!
+                        if (idx == 0 && totalSegs > 1 && readyWaiters[1]?.isCompleted == false) {
+                            withTimeoutOrNull(150L) { readyWaiters[1]?.await() }
+                        }
+
                         // Coalesce already-downloaded consecutive TS segments to amortize MediaExtractor IPC by up to 48x!
                         val batchFirstFv = firstSeg.firstVideoPtsUs
                         if (!useFallbackTs && initMapBytes == null && !firstSeg.spec.discontinuity && batchFirstFv != null) {

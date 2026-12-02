@@ -24,15 +24,12 @@ android {
         applicationId = "com.jinbit.fastvideo"
         minSdk = 29
         targetSdk = 35
-        versionCode = 33
-        versionName = "1.3.18"
+        versionCode = 34
+        versionName = "1.3.19"
         resourceConfigurations += listOf("zh", "en")
     }
 
     packaging {
-        dex {
-            useLegacyPackaging = true
-        }
         resources {
             excludes += setOf(
                 "DebugProbesKt.bin",
