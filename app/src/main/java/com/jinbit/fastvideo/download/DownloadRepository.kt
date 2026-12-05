@@ -88,6 +88,23 @@ object DownloadRepository {
         prefs.edit().putBoolean("scan_hidden_nomedia_dirs", enabled).apply()
     }
 
+    fun getAppLanguage(): String =
+        prefs.getString("app_language_mode", "system").orEmpty().ifBlank { "system" }
+
+    fun setAppLanguage(mode: String) {
+        val valid = when (mode) {
+            "zh", "en" -> mode
+            else -> "system"
+        }
+        prefs.edit().putString("app_language_mode", valid).apply()
+    }
+
+    fun isAutoCheckUpdateEnabled(): Boolean = prefs.getBoolean("auto_check_github_update", true)
+
+    fun setAutoCheckUpdateEnabled(enabled: Boolean) {
+        prefs.edit().putBoolean("auto_check_github_update", enabled).apply()
+    }
+
     fun getVideoLibraryMode(): String =
         prefs.getString("video_lib_mode_v2", "downloaded").orEmpty().ifBlank { "downloaded" }
 

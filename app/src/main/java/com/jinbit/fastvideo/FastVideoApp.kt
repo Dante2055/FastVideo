@@ -5,24 +5,25 @@ import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.os.Build
 import com.jinbit.fastvideo.download.DownloadRepository
+import com.jinbit.fastvideo.ui.tr
 
 class FastVideoApp : Application() {
 
     override fun onCreate() {
         super.onCreate()
         instance = this
-        createNotificationChannel()
         DownloadRepository.init(this)
+        createNotificationChannel()
     }
 
     private fun createNotificationChannel() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             val channel = NotificationChannel(
                 CHANNEL_DOWNLOAD,
-                "高速视频下载",
+                tr("高速视频下载", "Video Downloads"),
                 NotificationManager.IMPORTANCE_LOW
             ).apply {
-                description = "显示视频多线程下载进度与网速"
+                description = tr("显示视频多线程下载进度与网速", "Shows multi-thread video download progress and speed")
                 setShowBadge(false)
             }
             val nm = getSystemService(NotificationManager::class.java)

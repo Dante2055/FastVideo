@@ -6,6 +6,7 @@ import com.jinbit.fastvideo.download.DownloadRepository
 import com.jinbit.fastvideo.model.MediaVariant
 import com.jinbit.fastvideo.model.SniffedMediaGroup
 import com.jinbit.fastvideo.net.HttpClients
+import com.jinbit.fastvideo.ui.tr
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -64,10 +65,10 @@ class HlsSniffer(
         synchronized(groups) {
             for (g in groups) {
                 if (cleanTitle.isNotBlank() &&
-                    (g.pageTitle.isBlank() || g.pageTitle.startsWith("http") || g.pageTitle.startsWith("网页视频"))
+                    (g.pageTitle.isBlank() || g.pageTitle.startsWith("http") || g.pageTitle.startsWith("网页视频") || g.pageTitle.startsWith("Web Video"))
                 ) {
                     g.pageTitle = cleanTitle
-                    if (g.customTitle.isBlank() || g.customTitle.startsWith("网页视频")) {
+                    if (g.customTitle.isBlank() || g.customTitle.startsWith("网页视频") || g.customTitle.startsWith("Web Video")) {
                         g.customTitle = cleanTitle
                     }
                     changed = true
@@ -313,7 +314,7 @@ class HlsSniffer(
             } else 0L
 
             val resHeight = inferHeightFromUrl(url)
-            val label = if (resHeight > 0) "${resHeight}P" else "高清 HLS"
+            val label = if (resHeight > 0) "${resHeight}P" else tr("高清 HLS", "HD HLS")
             val variant = MediaVariant(
                 label = label,
                 height = if (resHeight > 0) resHeight else 720,
@@ -343,7 +344,7 @@ class HlsSniffer(
         }
 
         val h = inferHeightFromUrl(url)
-        val label = if (h > 0) "${h}P" else "MP4 直链"
+        val label = if (h > 0) "${h}P" else tr("MP4 直链", "Direct MP4")
         val variant = MediaVariant(
             label = label,
             height = if (h > 0) h else 720,
@@ -612,7 +613,7 @@ class HlsSniffer(
                             !nameAttr.isNullOrBlank() && nameAttr.endsWith("p", true) -> nameAttr.uppercase()
                             shortSide > 0 -> "${shortSide}P"
                             inferredH > 0 -> "${inferredH}P"
-                            else -> "源画质"
+                            else -> tr("源画质", "Source")
                         }
                         val pairedAudio = when {
                             !audioGroupAttr.isNullOrBlank() -> audioByGroup[audioGroupAttr]?.firstOrNull()?.url ?: bestOverallAudioUrl
@@ -640,11 +641,11 @@ class HlsSniffer(
                 val rank = (labelRank[item.baseLabel] ?: 0) + 1
                 labelRank[item.baseLabel] = rank
                 when {
-                    rank == 1 -> "${item.baseLabel} 超清"
-                    rank == 2 && totalSame >= 3 -> "${item.baseLabel} 高清"
+                    rank == 1 -> "${item.baseLabel} ${tr("超清", "High")}"
+                    rank == 2 && totalSame >= 3 -> "${item.baseLabel} ${tr("高清", "Med")}"
                     rank == 2 -> item.baseLabel
-                    rank == 3 && totalSame >= 4 -> "${item.baseLabel} 标清"
-                    else -> "${item.baseLabel} 流畅"
+                    rank == 3 && totalSame >= 4 -> "${item.baseLabel} ${tr("标清", "Std")}"
+                    else -> "${item.baseLabel} ${tr("流畅", "Low")}"
                 }
             }
             MediaVariant(
@@ -920,9 +921,9 @@ class HlsSniffer(
     private fun guessTitleFromUrl(url: String): String {
         return try {
             val seg = Uri.parse(url).lastPathSegment?.substringBeforeLast('.') ?: "video"
-            seg.ifBlank { "网页视频" }
+            seg.ifBlank { tr("网页视频", "Web Video") }
         } catch (_: Exception) {
-            "网页视频"
+            tr("网页视频", "Web Video")
         }
     }
 

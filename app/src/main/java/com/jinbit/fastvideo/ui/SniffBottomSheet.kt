@@ -66,7 +66,7 @@ class SniffBottomSheet(
     fun show() {
         val groups = groupsProvider()
         if (groups.isEmpty()) {
-            Toast.makeText(context, "当前页面暂未嗅探到视频，请先点击网页播放按钮触发加载", Toast.LENGTH_SHORT).show()
+            Toast.makeText(context, tr("当前页面暂未嗅探到视频，请先点击网页播放按钮触发加载", "No video detected yet · Tap play on the webpage first"), Toast.LENGTH_SHORT).show()
             onDismissed(this)
             return
         }
@@ -178,7 +178,7 @@ class SniffBottomSheet(
             gravity = Gravity.CENTER_VERTICAL
         }
         val tvNet = TextView(context).apply {
-            text = "网络"
+            text = tr("网络", "Stream")
             setTextColor(Color.parseColor("#828785"))
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f)
             typeface = Typeface.DEFAULT_BOLD
@@ -193,7 +193,7 @@ class SniffBottomSheet(
         if (groups.size > 1) {
             val switchBtn = TextView(context).apply {
                 val curDur = if (group.durationSec > 0L) "${StoragePaths.formatDurationSec(group.durationSec)} · " else ""
-                text = "${curDur}视频源 ${groupIndex + 1}/${groups.size} ▾"
+                text = tr("${curDur}视频源 ${groupIndex + 1}/${groups.size} ▾", "${curDur}Source ${groupIndex + 1}/${groups.size} ▾")
                 setTextColor(Color.parseColor("#18B368"))
                 setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
                 typeface = Typeface.DEFAULT_BOLD
@@ -203,17 +203,17 @@ class SniffBottomSheet(
                     val items = groups.map { g ->
                         val durPart = when {
                             g.durationSec > 0L -> StoragePaths.formatDurationSec(g.durationSec)
-                            g.maxEstimatedBytes > 0L -> "直链"
+                            g.maxEstimatedBytes > 0L -> tr("直链", "Direct")
                             else -> "--:--"
                         }
-                        val resPart = g.bestResolutionLabel.ifBlank { "${g.variants.size}清晰度" }
+                        val resPart = g.bestResolutionLabel.ifBlank { tr("${g.variants.size}清晰度", "${g.variants.size}Q") }
                         val sizePart = if (g.maxEstimatedBytes > 0L) " · ${StoragePaths.formatBytes(g.maxEstimatedBytes)}" else ""
                         "[$durPart · $resPart$sizePart] ${g.displayTitle.take(24)}"
                     }
                     BrowserSheets.showSingleChoicePopover(
                         context = context,
                         anchorView = this,
-                        title = "切换视频源（长视频优先）",
+                        title = tr("切换视频源", "Select Video Stream"),
                         options = items,
                         selectedIndex = groupIndex,
                         widthDp = 340
@@ -332,16 +332,16 @@ class SniffBottomSheet(
             }
             val tvSub = TextView(context).apply {
                 if (isDownloaded) {
-                    text = "✓✓ 已下载"
+                    text = tr("✓✓ 已下载", "✓✓ Saved")
                     setTextColor(Color.parseColor("#18B368"))
                     typeface = Typeface.DEFAULT_BOLD
                 } else {
                     text = if (variant.estimatedBytes > 0L) {
                         StoragePaths.formatBytes(variant.estimatedBytes)
                     } else if (variant.isHls) {
-                        "HLS 流媒体"
+                        tr("HLS 流媒体", "HLS Stream")
                     } else {
-                        "直链视频"
+                        tr("直链视频", "Direct MP4")
                     }
                     setTextColor(Color.parseColor("#8A9099"))
                 }
@@ -398,13 +398,13 @@ class SniffBottomSheet(
         val localReady = StoragePaths.findExistingDownloadedFile(group.displayTitle, selectedVariant.label) != null
 
         bottomRow.addView(
-            actionTabItem("✕", "关闭", "#595F5C", false) {
+            actionTabItem("✕", tr("关闭", "Close"), "#595F5C", false) {
                 dialog?.dismiss()
             },
             LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f)
         )
         bottomRow.addView(
-            actionTabItem("✎", "重命名", "#595F5C", false) {
+            actionTabItem("✎", tr("重命名", "Rename"), "#595F5C", false) {
                 showRenameDialog(group) {
                     renderInto(container)
                 }
@@ -412,13 +412,13 @@ class SniffBottomSheet(
             LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f)
         )
         bottomRow.addView(
-            actionTabItem("▶", if (localReady) "播放本地" else "播放", "#18B368", true) {
+            actionTabItem("▶", if (localReady) tr("播放本地", "Play Local") else tr("播放", "Play"), "#18B368", true) {
                 triggerSmartPlay(group, group.variants[selectedVariantIndex])
             },
             LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f)
         )
         bottomRow.addView(
-            actionTabItem("⬇", "下载", "#1A1D1F", true) {
+            actionTabItem("⬇", tr("下载", "Download"), "#1A1D1F", true) {
                 enqueueDownload(group, group.variants[selectedVariantIndex])
                 renderInto(container)
             },
@@ -433,7 +433,7 @@ class SniffBottomSheet(
         onBeforePlay()
         val existingFile = StoragePaths.findExistingDownloadedFile(group.displayTitle, variant.label)
         if (existingFile != null) {
-            Toast.makeText(context, "已下载完成，直接秒开本地文件", Toast.LENGTH_SHORT).show()
+            Toast.makeText(context, tr("已下载完成，直接打开本地文件", "Already downloaded · Playing local file"), Toast.LENGTH_SHORT).show()
             PlayerActivity.launchLocal(context, existingFile)
         } else {
             PlayerActivity.launchOnline(
@@ -508,13 +508,16 @@ class SniffBottomSheet(
         if (hasSavedProgress) {
             Toast.makeText(
                 context,
-                "已更新视频源链接，从 ${existingTask!!.progressPercent}% 断点继续下载",
+                tr("已更新视频源链接，从 ${existingTask!!.progressPercent}% 断点继续下载", "Refreshed stream link · Resuming from ${existingTask!!.progressPercent}%"),
                 Toast.LENGTH_SHORT
             ).show()
         } else {
             val threads = DownloadRepository.threadCount.value
-            val modeLabel = if (threads <= 1) "1 线程顺序下载" else "${threads} 线程高速下载"
-            Toast.makeText(context, "已加入${modeLabel}：${variant.label}", Toast.LENGTH_SHORT).show()
+            Toast.makeText(
+                context,
+                tr("已加入下载（${threads} 线程）：${variant.label}", "Added to downloads (${threads}T): ${variant.label}"),
+                Toast.LENGTH_SHORT
+            ).show()
         }
         onDownloadEnqueued()
         dialog?.dismiss()
@@ -524,7 +527,7 @@ class SniffBottomSheet(
         BrowserSheets.showRenamePopover(
             context = context,
             anchorView = null,
-            title = "重命名视频",
+            title = tr("重命名视频", "Rename Video"),
             initialValue = group.displayTitle
         ) { newName ->
             if (newName.isNotBlank()) {

@@ -11,6 +11,7 @@ import android.provider.DocumentsContract
 import android.provider.MediaStore
 import androidx.core.content.ContextCompat
 import com.jinbit.fastvideo.download.DownloadRepository
+import com.jinbit.fastvideo.ui.tr
 import java.io.File
 import java.util.Locale
 
@@ -80,7 +81,7 @@ object LocalVideoScanner {
         }
 
         // 1. Primary shared storage (/storage/emulated/0)
-        tryAddRoot(Environment.getExternalStorageDirectory(), "内部存储", removable = false)
+        tryAddRoot(Environment.getExternalStorageDirectory(), tr("内部存储", "Internal Storage"), removable = false)
 
         // 2. StorageManager volumes (catches Type-C USB OTG drives & SD cards on Android 10-15+)
         try {
@@ -99,7 +100,7 @@ object LocalVideoScanner {
                         }.getOrNull()
                     }
                     val desc = sv.getDescription(context)?.takeIf { it.isNotBlank() }
-                        ?: if (sv.isRemovable) "外接存储" else "内部存储"
+                        ?: if (sv.isRemovable) tr("外接存储", "USB / SD") else tr("内部存储", "Internal Storage")
                     tryAddRoot(volDir, desc, removable = sv.isRemovable)
                 }
             }
@@ -115,7 +116,7 @@ object LocalVideoScanner {
                 if (markerIdx > 0) {
                     val rootFile = File(path.substring(0, markerIdx))
                     val isPrimary = rootFile.absolutePath.contains("/emulated/")
-                    tryAddRoot(rootFile, if (isPrimary) "内部存储" else "外接存储 (${rootFile.name})", removable = !isPrimary)
+                    tryAddRoot(rootFile, if (isPrimary) tr("内部存储", "Internal Storage") else tr("外接存储 (${rootFile.name})", "USB (${rootFile.name})"), removable = !isPrimary)
                 }
             }
         } catch (_: Exception) {
@@ -130,7 +131,7 @@ object LocalVideoScanner {
                     val n = child.name
                     if (n == "emulated" || n == "self" || n.startsWith("enc_") || n.startsWith("knox")) continue
                     if (child.isDirectory && child.canRead()) {
-                        tryAddRoot(child, "外接存储 ($n)", removable = true)
+                        tryAddRoot(child, tr("外接存储 ($n)", "USB ($n)"), removable = true)
                     }
                 }
             }
@@ -280,7 +281,7 @@ object LocalVideoScanner {
             val dispPath = formatFolderDisplayPath(dir, roots)
             val folderTitle = when {
                 canonParent == matchedVol?.canonicalRoot -> matchedVol.label
-                isRemovable -> "[外接] ${dir.name}"
+                isRemovable -> tr("[外接] ${dir.name}", "[USB] ${dir.name}")
                 else -> dir.name
             }
             buckets.add(
@@ -559,7 +560,7 @@ object LocalVideoScanner {
             return if (matched.isRemovable) {
                 if (rel.isBlank()) matched.label else "${matched.label}/$rel"
             } else {
-                rel.ifBlank { "根目录" }
+                rel.ifBlank { tr("根目录", "Root") }
             }
         }
         return dir.name.ifBlank { canon }

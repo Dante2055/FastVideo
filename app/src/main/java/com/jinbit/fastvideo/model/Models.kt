@@ -1,6 +1,7 @@
 package com.jinbit.fastvideo.model
 
 import android.os.Environment
+import com.jinbit.fastvideo.ui.tr
 import java.io.File
 import java.util.Locale
 
@@ -26,7 +27,7 @@ data class SniffedMediaGroup(
     val createdAt: Long = System.currentTimeMillis()
 ) {
     val displayTitle: String
-        get() = customTitle.ifBlank { pageTitle.ifBlank { "网页视频_${id.takeLast(6)}" } }
+        get() = customTitle.ifBlank { pageTitle.ifBlank { tr("网页视频_${id.takeLast(6)}", "Video_${id.takeLast(6)}") } }
 
     val maxEstimatedBytes: Long
         get() = variants.maxOfOrNull { it.estimatedBytes } ?: 0L
@@ -164,7 +165,8 @@ object StoragePaths {
         val base = sanitizeFileName(title)
         val suffix = if (resolutionLabel.isNotBlank() &&
             !base.endsWith("_$resolutionLabel", ignoreCase = true) &&
-            resolutionLabel != "源画质"
+            resolutionLabel != "源画质" &&
+            !resolutionLabel.equals("Source", ignoreCase = true)
         ) {
             "_$resolutionLabel"
         } else {

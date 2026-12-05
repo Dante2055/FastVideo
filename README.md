@@ -1,14 +1,14 @@
 # FastVideo for Android
 
 <p align="center">
-  <img src="docs/images/01-hero-banner.png" alt="FastVideo - Native 3-in-1 Android Video Suite" width="100%" />
+  <img src="docs/images/01-hero-banner-en.png" alt="FastVideo for Android" width="100%" />
 </p>
 
 <p align="center">
   <a href="https://github.com/Dante2055/FastVideo-Android/releases/latest">
     <img src="https://img.shields.io/github/v/release/Dante2055/FastVideo-Android?color=18B368&label=Latest%20Release&logo=github" alt="Latest Release" />
   </a>
-  <img src="https://img.shields.io/badge/APK%20Size-4.4%20MB-18B368" alt="APK Size 4.4 MB" />
+  <img src="https://img.shields.io/badge/APK%20Size-4.5%20MB-18B368" alt="APK Size 4.5 MB" />
   <img src="https://img.shields.io/badge/Platform-Android%2010%2B%20(API%2029--35)-3DDC84?logo=android&logoColor=white" alt="Android 10+" />
   <img src="https://img.shields.io/badge/Kotlin-1.9%2B-7F52FF?logo=kotlin&logoColor=white" alt="Kotlin" />
   <img src="https://img.shields.io/badge/Media3-ExoPlayer%201.5.1-0284C7" alt="Media3 ExoPlayer" />
@@ -19,82 +19,90 @@
   <b>English</b> &nbsp;|&nbsp; <a href="README_CN.md"><b>简体中文</b></a>
 </p>
 
-**FastVideo** is an ultra-lightweight (**4.4 MB** APK via R8 shrinking, Baseline Profile, and zero-copy DEX `mmap`), zero-telemetry, zero-ad **native 3-in-1 Android video utility** written in pure Kotlin. It combines an **ad-free web video sniffer browser**, a **1–32 thread HLS (`.m3u8`) / `.mp4` download & zero-re-encode muxing engine**, and a **1x–8x pitch-preserving hardware-accelerated player**.
+**FastVideo** is a **4.5 MB** open-source Android video app written in Kotlin. It puts three tools in one place: a **web video sniffer browser**, a **1–32 thread HLS (`.m3u8`) / `.mp4` downloader**, and a **1x–8x local video player**.
+
+No ads, no accounts, no analytics SDKs, and full **English / 简体中文** UI support.
 
 ---
 
-## Key Features & Real Device Previews
+## Features
 
-### 1. Ad-Free Video Sniffer Browser · Top-Right Popover Navigation
-
-<p align="center">
-  <img src="docs/images/02-browser-sniffer.png" alt="Ad-Free Video Sniffer Browser & Top-Right Popover Navigation" width="100%" />
-</p>
-
-- **Millisecond Multi-Bitrate Sniffing & Separate A/V Track Pairing**: Concurrently parses HLS (`.m3u8` Master & Media Playlists, including `#EXT-X-MEDIA:TYPE=AUDIO` demuxed audio/video streams, CMAF/fMP4 `.m4s` segments, AES-128 decryption, and disguised image-header stripping) alongside direct `.mp4` links (instant duration probing via initial 64 KB HTTP `Range` `moov/mvhd` parsing). Automatically groups `1080P / 720P / 480P / 360P` variants with estimated file sizes, suppresses audio-only noise tracks, and marks locally downloaded resolutions.
-- **Smart Feature-Length Prioritization & Short Ad-Clip Filtering**: Sorts multiple detected streams on a page by duration descending; once a primary video (`≥ 60s` or `≥ 20 MB`) is detected, short preview/bumper clips (`≤ 15s`) are automatically filtered out.
-- **Multi-Layer Ad Blocking & User-Gesture Popup Guard**: Blocks third-party ad networks, analytics trackers, and redirect traps at the WebView network layer, paired with DOM `MutationObserver` overlay cleanup (compatible with streaming SSR first-paint rendering while allowing genuine user-initiated `<a target="_blank">` and `window.open` navigation).
-- **In-Place Top-Right Rounded Popovers**: Tapping the `[1]` tab badge or `⋮` quick menu opens a crisp rounded popover right in the top-right thumb zone, supporting multi-level in-place navigation for tab switching, bookmark drag-reordering, adding/editing, and confirmations without jumping to bottom drawers.
-- **Zero-Disk Instant Stream Playback**: Tap **Play** in the sniff sheet to stream any detected variant directly in the built-in hardware player, automatically forwarding live session `Referer / Origin / Cookie / User-Agent` headers.
-
-### 2. 1–32 Thread Dual-Mode Download Engine · Full-Screen Capsule Settings
+### 1. Built-In Video Sniffer Browser
 
 <p align="center">
-  <img src="docs/images/03-downloader-engine.png" alt="1-32 Thread Dual-Mode Download Engine & Full-Screen Settings" width="100%" />
+  <img src="docs/images/02-browser-sniffer-en.png" alt="Built-In Video Sniffer Browser" width="100%" />
 </p>
 
-- **Two Storage & Muxing Strategies (One-Tap Toggle in Settings)**:
-  - **Streaming Direct-Write Muxing (Enabled by Default)**: Downloads and muxes HLS segments sequentially straight into the target `.mp4` on the fly while immediately releasing segment buffers—delivering zero post-download merge wait and minimal storage overhead.
-  - **64-Segment Indexed `.pack` Compaction (Resumable Mode)**: Packs every 64 segments atomically into an indexed `.pack` volume with an offset table and 8-byte integrity trailer; eliminates small-file filesystem overhead during final remuxing, preserves resume checkpoints across pauses/restarts, and provides **3-stage corrupt-segment self-healing** (head/tail payload verification → targeted single-segment network re-fetch → byte-offset skip fallback).
-- **Adaptive Rate-Limit Self-Healing**: Supports live switching across `1 / 4 / 8 / 16 / 24 / 32` concurrent threads; automatically triggers exponential backoff cooldown and `1–2` thread probe recovery upon `HTTP 429 / 503 / 403` throttling without altering your global thread preference.
-- **One-Tap Origin Webpage Jump (`来源 ›`)**: Persists the originating webpage URL for every task; tap the non-truncating inline `来源 ›` tag at the end of a task title (or long-press any download card) to jump straight back to the source page (focusing an existing tab, loading in an idle home tab, or opening a new tab without overwriting active browsing) to refresh expired signed URLs and resume.
-- **Full-Screen Segmented Capsule Settings**: Accessed via `⋮ → Settings`, presenting thread count, default decoder, loop mode, and long-press fast-forward speed as flat inline segmented capsule bars that apply immediately in a single tap.
+- **Automatic HLS & MP4 Detection**: Detects `.m3u8` playlists and direct `.mp4` links as pages load, groups available resolutions (`1080P / 720P / 480P / 360P`) with estimated file sizes, and marks resolutions you have already downloaded.
+- **Short Ad-Clip Filtering**: Sorts detected streams by duration so the main video stays on top; once a full video (`≥ 60s` or `≥ 20 MB`) is found, short preview/ad clips (`≤ 15s`) are hidden automatically.
+- **Ad & Popup Blocking**: Blocks common ad domains, tracking scripts, and floating overlay traps while keeping normal user-clicked links working.
+- **Play Without Downloading**: Tap **Play** in the sniff panel to stream any detected resolution directly in the built-in player without saving to disk.
+- **Tabs & Bookmarks**: Manage multiple tabs and drag-to-reorder bookmarks from the top-right menu.
 
-### 3. 1x–8x Pitch-Preserving Hardware Player & Full-Storage Video Library
+### 2. 1–32 Thread Downloader & Settings
 
 <p align="center">
-  <img src="docs/images/04-hardware-player.png" alt="1x-8x Pitch-Preserving Hardware Player & Playlist Drawer" width="100%" />
+  <img src="docs/images/03-downloader-engine-en.png" alt="1-32 Thread Downloader & Settings" width="100%" />
 </p>
 
-- **Deep `MediaCodec` Hardware Tuning + Seamless HW/SW Live Switch**: Prioritizes unrestricted hardware decoders with asynchronous frame queueing and resolution-tiered `OperatingRate` hints (`720P → 240fps`, `1080P → 120fps`, `4K → 60fps`). Switch between **Hardware / CPU Software** decoding live from the top bar without losing playback position.
-- **Clear Pitch-Corrected Audio Across 1x–8x**: Built-in `1x / 2x / 3x / 4x / 6x / 8x` speed selector plus press-and-hold temporary boost (default `3x`, configurable to `2x / 3x / 4x / 6x` with zero center-screen HUD clutter). Powered by the `Sonic` audio processor so even `6x / 8x` retains intelligible speech while automatically dropping late non-reference frames to prevent stalls.
-- **Quick-Jump Bar & Distraction-Free Touch Gestures**: Bottom `<< 10m / < 1m / < 10s / 10s > / 1m > / 10m >>` jump pills, center double-tap pause/resume without center overlay occlusion, left/right double-tap `15s` seek, duration-adaptive horizontal scrub, and vertical brightness/volume gestures.
-- **Hybrid Device + USB OTG Scanner & Multi-Select Folder Visibility**: Scans internal storage and mounted Type-C USB drives / SD cards via a dual `MediaStore` + filesystem engine (automatically skipping `< 1 MB` cache fragments, with optional `.nomedia` scanning), adapts to a 2-column grid on tablets (`≥ 600dp`), dynamically updates the header title to the active scope/folder, and supports batch multi-select folder show/hide filtering.
-- **Context-Aware Playlist Drawer & 3 Loop Modes**: Slide-out translucent playlist drawer locked to the current video's folder context (thumbnails, resolution badges, watch-progress bars, and newest/size/name sorting) with crisp vector toggles for **List Loop / Shuffle (full-round non-repeating) / Single Loop**.
+- **Two Write Modes (Toggle in Settings)**:
+  - **Streaming Direct-Write (Default)**: Writes HLS segments straight into the target `.mp4` as they arrive—no merge wait at the end and minimal extra disk usage (does not keep pause checkpoints).
+  - **Resumable `.pack` Mode**: Turn off Streaming Direct-Write to save checkpoints on disk so paused or interrupted downloads can resume across app restarts.
+- **Rate-Limit Backoff**: Choose `1 / 4 / 8 / 16 / 24 / 32` download threads; if a server returns `HTTP 403 / 429 / 503`, FastVideo cools down and probes at `1–2` threads automatically without changing your saved setting.
+- **Jump Back to Source Page (`Source ›`)**: Every download remembers the webpage it came from. Tap `Source ›` on a task card (or long-press the card) to reopen that page if a signed video link expires.
+- **Language, Updates & Sharing**: Switch between **Auto / 中文 / English**, check and install new GitHub Releases in-app, or share the project link from **About FastVideo**.
+
+### 3. 1x–8x Hardware Video Player & Local Library
+
+<p align="center">
+  <img src="docs/images/04-hardware-player-en.png" alt="1x-8x Hardware Video Player" width="100%" />
+</p>
+
+- **1x–8x Playback with Audible Speech**: Speed menu (`1x / 2x / 3x / 4x / 6x / 8x`) plus press-and-hold temporary fast-forward (default `3x`, configurable in Settings). Speech stays pitch-corrected and audible even at `6x` and `8x`.
+- **Live HW / SW Decoder Switch**: Uses hardware decoding by default for battery efficiency, with a one-tap **HW / SW** toggle in the top bar if a file uses an unusual codec profile.
+- **Touch Controls & Playlist Drawer**: Quick jump bar (`10s / 1m / 10m`), double-tap center to pause/resume, double-tap sides to seek `15s`, horizontal swipe to scrub, vertical swipe for brightness/volume, and a right-side folder playlist drawer (`List Loop / Shuffle / Single Loop`).
+- **Internal Storage + USB OTG Library**: Scans device folders and plugged-in Type-C USB drives / SD cards, filters out `< 1 MB` cache clips, lets you show or hide specific folders, and switches to a 2-column grid on tablets.
 
 ---
 
-## Download & Installation
+## Download & Install
 
-Download the latest signed release `FastVideo-vX.Y.Z.apk` from the [**Releases Page**](https://github.com/Dante2055/FastVideo-Android/releases) (requires **Android 10 / API 29+**).
+1. Download the latest `FastVideo-vX.Y.Z.apk` from [**GitHub Releases**](https://github.com/Dante2055/FastVideo-Android/releases) (requires **Android 10 / API 29+**).
+2. For later updates, open **`⋮ → About FastVideo → Check for Updates`** inside the app (or leave auto-check on launch enabled).
 
-> **Note on Android Unknown-Source Prompts**:
-> - Release APKs are signed with the developer's dedicated RSA release certificate using **APK Signature Scheme v1/v2/v3**.
-> - Because FastVideo is an independent open-source utility distributed directly via GitHub rather than commercial app stores, custom ROMs (HyperOS/MIUI, ColorOS, OriginOS, HarmonyOS, Play Protect) may show a standard sideload prompt on first install.
-> - FastVideo runs **100% locally on your device with zero analytics SDKs, zero background uploads, and zero user accounts**. Storage permission is requested solely to read/write local video files (default download path: `/sdcard/Download/FastVideo`). You can inspect the full source code and build the APK yourself at any time.
+> **About Android Unknown-Source Warnings**:
+> Release APKs are signed with the developer's RSA release key (APK Signature Scheme v1/v2/v3). Because FastVideo is distributed directly on GitHub rather than through commercial app stores, Android / Play Protect / OEM ROMs (HyperOS, ColorOS, OriginOS, etc.) may show a standard sideload warning on first install. The app runs entirely offline/locally except for websites you visit and GitHub Release update checks; storage access is used only to read local videos and write downloads to `/sdcard/Download/FastVideo`.
+
+---
+
+## Under the Hood
+
+For developers interested in how the internals work:
+
+- **4.5 MB Binary Size**: Built with R8 full-mode code/resource shrinking, a Baseline Profile, and `useLegacyPackaging = false` so DEX bytecode is `mmap`-loaded directly from the APK without duplicate extraction on disk. All UI views and icons are drawn with lightweight Android `View` layouts and custom `Canvas` vector paths rather than heavy third-party UI kits.
+- **Zero-Re-encode HLS Remuxing**: `HlsSniffer` and `HlsMuxDownloader` handle Master/Media playlists, demuxed `#EXT-X-MEDIA:TYPE=AUDIO` audio/video tracks, CMAF/fMP4 (`#EXT-X-MAP` + `.m4s`), AES-128 CBC decryption, and `MpegTsSanitizer` stripping for segments disguised with fake PNG/JPEG/GIF headers—remuxing elementary streams into `.mp4` without transcoding. Direct `.mp4` URLs probe duration via a 64 KB HTTP `Range` read of the `moov/mvhd` box.
+- **64-Segment `.pack` Format & 3-Stage Recovery**: In resumable mode, every 64 segments are compacted into one indexed `.pack` volume with an offset table and an 8-byte integrity trailer, avoiding thousands of small `.ts` files during final muxing. Bad segments go through three recovery steps: head/tail sync-byte verification → single-segment network re-fetch → byte-offset skip fallback.
+- **High-Rate `MediaCodec` + `Sonic` Pipeline**: `PlayerActivity` enables asynchronous `MediaCodec` queueing with resolution-based `KEY_OPERATING_RATE` hints (`720P → 240fps`, `1080P → 120fps`, `4K → 60fps`), drops late non-reference frames at `≥ 4x` to prevent decoder stalls, and routes audio through Media3's `Sonic` time-stretcher.
+- **Verified In-App Updater**: `AppUpdater` queries `api.github.com/repos/Dante2055/FastVideo-Android/releases/latest`, streams the APK while computing its `SHA-256` hash against the digest published in the release notes, and launches the system package installer via `FileProvider`.
 
 ---
 
 ## Build from Source
 
-### Prerequisites
-- **JDK 17** or **JDK 21**
-- **Android SDK** (`compileSdk = 35`, `minSdk = 29`)
-
-### Build Commands
+Requires **JDK 17** (or **JDK 21**) and **Android SDK 35** (`minSdk = 29`).
 
 ```bash
 git clone https://github.com/Dante2055/FastVideo-Android.git
 cd FastVideo-Android
 
-# Build Debug APK
+# Debug APK
 ./gradlew assembleDebug
 
-# Build Release APK (automatically falls back to debug signing if keystore.properties is absent)
+# Release APK (falls back to debug signing if keystore.properties is not present)
 ./gradlew assembleRelease
 ```
 
-To sign release builds with your own keystore, create an untracked `keystore.properties` in the project root:
+To sign release builds with your own key, create an untracked `keystore.properties` in the repository root:
 
 ```properties
 storeFile=keystore/release.jks
@@ -109,35 +117,37 @@ keyPassword=your_key_password
 
 ```text
 app/src/main/java/com/jinbit/fastvideo/
-├── FastVideoApp.kt                 # Application entry & global repository initialization
+├── FastVideoApp.kt                 # Application entry & global initialization
 ├── download/
-│   ├── DownloadRepository.kt       # Task persistence, bookmarks, folder visibility & settings state
-│   ├── DownloadService.kt          # Foreground download service & live notification progress
-│   └── HlsMuxDownloader.kt         # 1-32 thread HLS/MP4 engine, streaming mux, 64-seg .pack & 3-stage self-healing
+│   ├── DownloadRepository.kt       # Queue persistence, bookmarks, folder filters & app preferences
+│   ├── DownloadService.kt          # Foreground download service & notification progress
+│   └── HlsMuxDownloader.kt         # 1-32 thread HLS/MP4 downloader, direct muxing & .pack recovery
 ├── model/
-│   ├── LocalVideoScanner.kt        # Hybrid MediaStore + filesystem (incl. USB OTG / SD) video scanner
-│   └── Models.kt                   # Media variants, download task models (with origin pageUrl) & storage paths
+│   ├── LocalVideoScanner.kt        # MediaStore + filesystem (USB OTG / SD) video scanner
+│   └── Models.kt                   # Stream variants, task state & file path helpers
 ├── net/
-│   ├── HttpClients.kt              # Shared high-concurrency OkHttp connection pool & header forwarding
-│   ├── MpegTsSanitizer.kt          # Disguised image-header stripper & TS/fMP4/AAC payload integrity validator
-│   └── StreamingMediaSupport.kt    # Streaming session headers & direct-link helpers
+│   ├── AppUpdater.kt               # GitHub Release checker, SHA-256 APK downloader & FileProvider installer
+│   ├── HttpClients.kt              # Shared OkHttp pool & session header forwarding
+│   ├── MpegTsSanitizer.kt          # Fake image-header stripper & TS/fMP4/AAC payload checks
+│   └── StreamingMediaSupport.kt    # Direct-stream header helpers
 ├── sniffer/
-│   ├── AdBlocker.kt                # Network-layer ad/tracker blocker & anti-redirect guard
-│   └── HlsSniffer.kt               # Concurrent HLS master/media playlist parser & MP4 Range duration prober
+│   ├── AdBlocker.kt                # Domain/script ad blocker & popup guard
+│   └── HlsSniffer.kt               # Concurrent HLS playlist parser & MP4 Range duration prober
 └── ui/
-    ├── MainActivity.kt             # 3-tab shell (Browser / Downloads / Video Library) & external intent router
-    ├── BrowserViewController.kt    # Multi-tab sniffer WebView, origin-page tab focus & flash-free DOM cleanup
-    ├── BrowserSheets.kt            # Top-right multi-level popover stack & full-screen segmented settings
-    ├── SniffBottomSheet.kt         # Multi-resolution sheet (instant stream / download / expired-link resume)
-    ├── DownloadsViewController.kt  # Download queue cards, inline '来源 ›' jump & thread-picker popover
-    ├── VideosViewController.kt     # Video library search, folder scope filter, tablet 2-col grid & jank-free thumbs
-    └── PlayerActivity.kt           # Hardware-accelerated ExoPlayer, 1x-8x Sonic audio, jump bar & playlist drawer
+    ├── I18n.kt                     # Runtime Chinese/English localization helper
+    ├── MainActivity.kt             # 3-tab shell, live language refresh & startup update check
+    ├── BrowserViewController.kt    # Multi-tab WebView, source-page tab focus & DOM ad cleanup
+    ├── BrowserSheets.kt            # Top-right popovers, Settings page & About/Update sheet
+    ├── SniffBottomSheet.kt         # Resolution picker (instant stream / download / link refresh)
+    ├── DownloadsViewController.kt  # Download cards, inline 'Source ›' jump & thread selector
+    ├── VideosViewController.kt     # Local video search, folder visibility filter & tablet grid
+    └── PlayerActivity.kt           # ExoPlayer UI, 1x-8x Sonic speed control & playlist drawer
 ```
 
 ---
 
 ## Disclaimer & License
 
-1. This project is developed strictly for learning and researching Android streaming media protocols, multi-threaded network transport, and Media3 hardware decoding.
-2. Please comply with applicable local laws and the terms of service of target websites. Only download media for personal study or where you hold proper authorization; never use this software for copyright infringement or commercial piracy.
-3. Released under the [MIT License](LICENSE).
+1. FastVideo is built for learning and researching streaming protocols, multi-threaded HTTP transport, and Android Media3 playback.
+2. Please respect local laws and website terms of service. Only download videos you own or have permission to save.
+3. Licensed under the [MIT License](LICENSE).

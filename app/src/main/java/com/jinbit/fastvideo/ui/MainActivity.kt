@@ -39,6 +39,8 @@ import androidx.core.view.WindowInsetsCompat
 import androidx.lifecycle.lifecycleScope
 import com.jinbit.fastvideo.download.DownloadRepository
 import com.jinbit.fastvideo.model.TaskStatus
+import com.jinbit.fastvideo.net.AppUpdater
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.launch
 
@@ -59,7 +61,11 @@ class MainActivity : AppCompatActivity() {
         super.onCreate(savedInstanceState)
         requestNecessaryPermissionsIfNeeded()
 
-        browserController = BrowserViewController(this) {}
+        browserController = BrowserViewController(
+            context = this,
+            onLanguageChanged = { refreshLanguageTexts() },
+            onDownloadEnqueued = {}
+        )
         downloadsController = DownloadsViewController(this, lifecycleScope) { originUrl ->
             switchTab(0)
             browserController.openOrFocusOriginUrl(originUrl)
@@ -101,6 +107,26 @@ class MainActivity : AppCompatActivity() {
                 }
             }
         }
+
+        if (DownloadRepository.isAutoCheckUpdateEnabled() && AppUpdater.shouldRunStartupAutoCheck()) {
+            lifecycleScope.launch {
+                delay(1200L)
+                val res = AppUpdater.checkLatestRelease(this@MainActivity)
+                if (res is AppUpdater.CheckResult.UpdateAvailable &&
+                    !AppUpdater.wasPromptDismissed(res.info.tagName) &&
+                    !isFinishing && !isDestroyed
+                ) {
+                    BrowserSheets.showUpdatePromptPopover(
+                        context = this@MainActivity,
+                        info = res.info,
+                        onOpenUrl = { url ->
+                            switchTab(0)
+                            browserController.openOrFocusOriginUrl(url)
+                        }
+                    )
+                }
+            }
+        }
     }
 
     override fun onNewIntent(intent: Intent) {
@@ -120,9 +146,26 @@ class MainActivity : AppCompatActivity() {
 
     override fun onResume() {
         super.onResume()
+        AppUpdater.resumePendingInstallIfAllowed(this)
         if (currentTab == 1) downloadsController.refreshStorageLabel()
         if (currentTab == 2) videosController.reloadVideos()
     }
+
+    private fun refreshLanguageTexts() {
+        val navNames = bottomNavNames()
+        tabLabels.forEachIndexed { i, tv ->
+            if (i in navNames.indices) tv.text = navNames[i]
+        }
+        browserController.refreshLanguageTexts()
+        downloadsController.refreshLanguageTexts()
+        videosController.refreshLanguageTexts()
+    }
+
+    private fun bottomNavNames(): List<String> = listOf(
+        tr("浏览器", "Browser"),
+        tr("下载队列", "Downloads"),
+        tr("本地视频库", "Library")
+    )
 
     private fun handleIncomingIntent(intent: Intent?) {
         if (intent == null) return
@@ -187,7 +230,7 @@ class MainActivity : AppCompatActivity() {
             insets
         }
 
-        val labels = listOf("浏览器", "下载队列", "本地视频库")
+        val labels = bottomNavNames()
         labels.forEachIndexed { idx, label ->
             val wrap = FrameLayout(this).apply {
                 setPadding(0, dp(2), 0, dp(2))

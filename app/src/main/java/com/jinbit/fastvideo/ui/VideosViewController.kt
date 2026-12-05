@@ -77,6 +77,9 @@ class VideosViewController(
     private val btnScopeFilter: FrameLayout
     private val ivScopeFilter: ImageView
     private val btnSort: TextView
+    private val btnRefresh: TextView
+    private val tvPermMsg: TextView
+    private val btnPermGrant: TextView
     private val emptyView: TextView
     private val permBanner: LinearLayout
     private val gridManager: GridLayoutManager
@@ -126,7 +129,7 @@ class VideosViewController(
         }
         titleCol.addView(tvHeaderTitle)
         tvSummary = TextView(context).apply {
-            text = "正在扫描视频..."
+            text = tr("正在扫描视频...", "Scanning videos...")
             setTextColor(Color.parseColor("#6F767E"))
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
             maxLines = 1
@@ -134,26 +137,26 @@ class VideosViewController(
         }
         titleCol.addView(tvSummary)
 
-        btnSort = chipBtn("最新 ▾") {
-            val labels = listOf("按最新时间排序", "按文件大小排序", "按名称排序")
+        btnSort = chipBtn(sortChipText()) {
+            val labels = listOf(
+                tr("按最新时间排序", "Sort by newest"),
+                tr("按文件大小排序", "Sort by size"),
+                tr("按名称排序", "Sort by name")
+            )
             BrowserSheets.showSingleChoicePopover(
                 context = context,
                 anchorView = btnSort,
-                title = "排序方式",
+                title = tr("排序方式", "Sort By"),
                 options = labels,
                 selectedIndex = sortMode.ordinal,
                 widthDp = 264
             ) { which ->
                 sortMode = SortMode.entries[which]
-                btnSort.text = when (sortMode) {
-                    SortMode.NEWEST -> "最新 ▾"
-                    SortMode.LARGEST -> "大小 ▾"
-                    SortMode.NAME -> "名称 ▾"
-                }
+                btnSort.text = sortChipText()
                 applyFilterAndSort()
             }
         }
-        val btnRefresh = chipBtn("↻ 刷新") { reloadVideos(forceFullRescan = true) }
+        btnRefresh = chipBtn(tr("↻ 刷新", "↻ Refresh")) { reloadVideos(forceFullRescan = true) }
 
         titleRow.addView(
             titleCol,
@@ -175,7 +178,7 @@ class VideosViewController(
         }
 
         searchInput = EditText(context).apply {
-            hint = "🔍 搜索视频名称..."
+            hint = tr("🔍 搜索视频名称...", "🔍 Search video name...")
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f)
             setTextColor(Color.parseColor("#1A1D1F"))
             setHintTextColor(Color.parseColor("#8A9099"))
@@ -199,7 +202,7 @@ class VideosViewController(
             scaleType = ImageView.ScaleType.CENTER
         }
         btnScopeFilter = FrameLayout(context).apply {
-            contentDescription = "切换视频目录范围"
+            contentDescription = tr("切换视频目录范围", "Switch video folder scope")
             isClickable = true
             isFocusable = true
             addView(ivScopeFilter, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
@@ -229,13 +232,13 @@ class VideosViewController(
                 setStroke(dp(1), Color.parseColor("#FDE68A"))
             }
             visibility = View.GONE
-            val tvMsg = TextView(context).apply {
-                text = "未开启所有文件访问权限，部分目录及外接 U 盘视频可能无法显示"
+            tvPermMsg = TextView(context).apply {
+                text = tr("未开启所有文件访问权限，部分目录及外接 U 盘视频可能无法显示", "All-files access not granted; some folders or USB drives may be hidden")
                 setTextColor(Color.parseColor("#92400E"))
                 setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.8f)
             }
-            val btnGrant = TextView(context).apply {
-                text = "去开启"
+            btnPermGrant = TextView(context).apply {
+                text = tr("去开启", "Grant")
                 setTextColor(Color.WHITE)
                 setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.8f)
                 typeface = Typeface.DEFAULT_BOLD
@@ -246,8 +249,8 @@ class VideosViewController(
                 }
                 setOnClickListener { openAllFilesAccessSettings() }
             }
-            addView(tvMsg, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f).apply { rightMargin = dp(8) })
-            addView(btnGrant)
+            addView(tvPermMsg, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f).apply { rightMargin = dp(8) })
+            addView(btnPermGrant)
         }
         rootView.addView(permBanner, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply {
             leftMargin = dp(12)
@@ -292,7 +295,7 @@ class VideosViewController(
         }
 
         emptyView = TextView(context).apply {
-            text = "目录中暂无视频文件"
+            text = tr("目录中暂无视频文件", "No videos in this folder")
             setTextColor(Color.parseColor("#8A9099"))
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
             gravity = Gravity.CENTER
@@ -320,15 +323,31 @@ class VideosViewController(
         return if (context.resources.configuration.screenWidthDp >= 600) 2 else 1
     }
 
+    private fun sortChipText(): String = when (sortMode) {
+        SortMode.NEWEST -> tr("最新 ▾", "Newest ▾")
+        SortMode.LARGEST -> tr("大小 ▾", "Size ▾")
+        SortMode.NAME -> tr("名称 ▾", "Name ▾")
+    }
+
+    fun refreshLanguageTexts() {
+        btnSort.text = sortChipText()
+        btnRefresh.text = tr("↻ 刷新", "↻ Refresh")
+        searchInput.hint = tr("🔍 搜索视频名称...", "🔍 Search video name...")
+        btnScopeFilter.contentDescription = tr("切换视频目录范围", "Switch video folder scope")
+        tvPermMsg.text = tr("未开启所有文件访问权限，部分目录及外接 U 盘视频可能无法显示", "All-files access not granted; some folders or USB drives may be hidden")
+        btnPermGrant.text = tr("去开启", "Grant")
+        applyFilterAndSort()
+    }
+
     private fun resolveHeaderTitle(): String {
         return when (currentMode) {
-            MODE_DOWNLOADED -> "FastVideo 下载"
+            MODE_DOWNLOADED -> tr("FastVideo 下载", "FastVideo Downloads")
             MODE_SINGLE_FOLDER -> {
                 val bucketName = folderBuckets.firstOrNull { it.canonicalPath == selectedFolderCanon }?.folderName
                 bucketName?.takeIf { it.isNotBlank() }
-                    ?: File(selectedFolderCanon).name.ifBlank { "所有视频" }
+                    ?: File(selectedFolderCanon).name.ifBlank { tr("所有视频", "All Videos") }
             }
-            else -> "所有视频"
+            else -> tr("所有视频", "All Videos")
         }
     }
 
@@ -436,7 +455,7 @@ class VideosViewController(
         tvHeaderTitle.text = resolveHeaderTitle()
         reloadJob = scope.launch {
             if (downloadedVideos.isEmpty() && allDeviceVideos.isEmpty()) {
-                tvSummary.text = "正在扫描视频..."
+                tvSummary.text = tr("正在扫描视频...", "Scanning videos...")
             }
 
             // Stage 1: Instant scan of FastVideo's own download folder (<3ms) so default view paints immediately
@@ -506,20 +525,23 @@ class VideosViewController(
 
         when (currentMode) {
             MODE_DOWNLOADED -> {
-                tvHeaderTitle.text = "FastVideo 下载"
+                tvHeaderTitle.text = tr("FastVideo 下载", "FastVideo Downloads")
                 val list = sortVideos(
                     if (q.isEmpty()) downloadedVideos
                     else downloadedVideos.filter { it.name.lowercase().contains(q) }
                 )
                 adapter.submit(list, showFolderTag = false)
                 emptyView.text = if (q.isNotEmpty()) {
-                    "未找到匹配「$filterQuery」的视频"
+                    tr("未找到匹配「$filterQuery」的视频", "No videos matching \"$filterQuery\"")
                 } else {
-                    "FastVideo 下载目录暂无视频\n点击搜索框右侧目录图标可切换查看全机与外接 U 盘视频"
+                    tr("FastVideo 下载目录暂无视频\n点击搜索框右侧目录图标可切换查看全机与外接 U 盘视频", "No downloaded videos yet\nTap the folder icon on the right to view all device & USB videos")
                 }
                 emptyView.visibility = if (list.isEmpty()) View.VISIBLE else View.GONE
                 val totalBytes = downloadedVideos.sumOf { it.sizeBytes }
-                tvSummary.text = "共 ${downloadedVideos.size} 部 (${StoragePaths.formatBytes(totalBytes)}) · 剩余 ${StoragePaths.formatBytes(freeBytes)}"
+                tvSummary.text = tr(
+                    "共 ${downloadedVideos.size} 部 (${StoragePaths.formatBytes(totalBytes)}) · 剩余 ${StoragePaths.formatBytes(freeBytes)}",
+                    "${downloadedVideos.size} videos (${StoragePaths.formatBytes(totalBytes)}) · Free ${StoragePaths.formatBytes(freeBytes)}"
+                )
             }
 
             MODE_SINGLE_FOLDER -> {
@@ -540,13 +562,20 @@ class VideosViewController(
                     else activeBucket.videos.filter { it.name.lowercase().contains(q) }
                 )
                 adapter.submit(list, showFolderTag = false)
-                emptyView.text = if (q.isNotEmpty()) "该目录下未找到匹配视频" else "该目录暂无视频"
+                emptyView.text = if (q.isNotEmpty()) {
+                    tr("该目录下未找到匹配视频", "No matching videos in this folder")
+                } else {
+                    tr("该目录暂无视频", "No videos in this folder")
+                }
                 emptyView.visibility = if (list.isEmpty()) View.VISIBLE else View.GONE
-                tvSummary.text = "共 ${activeBucket.videos.size} 部 (${StoragePaths.formatBytes(activeBucket.totalBytes)}) · 剩余 ${StoragePaths.formatBytes(freeBytes)}"
+                tvSummary.text = tr(
+                    "共 ${activeBucket.videos.size} 部 (${StoragePaths.formatBytes(activeBucket.totalBytes)}) · 剩余 ${StoragePaths.formatBytes(freeBytes)}",
+                    "${activeBucket.videos.size} videos (${StoragePaths.formatBytes(activeBucket.totalBytes)}) · Free ${StoragePaths.formatBytes(freeBytes)}"
+                )
             }
 
             else -> {
-                tvHeaderTitle.text = "所有视频"
+                tvHeaderTitle.text = tr("所有视频", "All Videos")
                 val enabledBuckets = folderBuckets.filter { it.canonicalPath !in hiddenFolders }
                 val enabledRaw = enabledBuckets.flatMap { it.videos }
                 val list = sortVideos(
@@ -557,14 +586,17 @@ class VideosViewController(
                 )
                 adapter.submit(list, showFolderTag = true)
                 emptyView.text = when {
-                    q.isNotEmpty() -> "未找到匹配「$filterQuery」的视频"
+                    q.isNotEmpty() -> tr("未找到匹配「$filterQuery」的视频", "No videos matching \"$filterQuery\"")
                     folderBuckets.isNotEmpty() && enabledBuckets.isEmpty() ->
-                        "所有目录均已被隐藏\n点击搜索框右侧目录按钮可重新勾选要显示的文件夹"
-                    else -> "设备中暂无可播放的视频文件"
+                        tr("所有目录均已被隐藏\n点击搜索框右侧目录按钮可重新勾选要显示的文件夹", "All folders are hidden\nTap the folder filter icon to re-enable folders")
+                    else -> tr("设备中暂无可播放的视频文件", "No playable video files on device")
                 }
                 emptyView.visibility = if (list.isEmpty()) View.VISIBLE else View.GONE
                 val totalBytes = enabledRaw.sumOf { it.sizeBytes }
-                tvSummary.text = "共 ${enabledRaw.size} 部 (${StoragePaths.formatBytes(totalBytes)}) · 剩余 ${StoragePaths.formatBytes(freeBytes)}"
+                tvSummary.text = tr(
+                    "共 ${enabledRaw.size} 部 (${StoragePaths.formatBytes(totalBytes)}) · 剩余 ${StoragePaths.formatBytes(freeBytes)}",
+                    "${enabledRaw.size} videos (${StoragePaths.formatBytes(totalBytes)}) · Free ${StoragePaths.formatBytes(freeBytes)}"
+                )
             }
         }
     }
@@ -728,7 +760,7 @@ class VideosViewController(
             tvName.text = item.name
             val resumeMs = DownloadRepository.getResumePosition(boundPath)
             val resumeText = if (resumeMs > 5_000L) {
-                " · 上次看到 ${StoragePaths.formatDurationSec(resumeMs / 1000L)}"
+                tr(" · 上次看到 ${StoragePaths.formatDurationSec(resumeMs / 1000L)}", " · Watched ${StoragePaths.formatDurationSec(resumeMs / 1000L)}")
             } else ""
             val folderPart = if (showFolderTag && item.folderLabel.isNotBlank()) {
                 " · ${item.folderLabel}"
@@ -890,17 +922,17 @@ class VideosViewController(
                 if (item.file.renameTo(dest)) {
                     reloadVideos()
                 } else {
-                    Toast.makeText(context, "重命名失败", Toast.LENGTH_SHORT).show()
+                    Toast.makeText(context, tr("重命名失败", "Rename failed"), Toast.LENGTH_SHORT).show()
                 }
             },
             onDelete = {
                 val srt = File(item.file.parentFile, "${item.file.nameWithoutExtension}.srt")
                 if (srt.exists()) srt.delete()
                 if (item.file.delete()) {
-                    Toast.makeText(context, "已删除并释放空间", Toast.LENGTH_SHORT).show()
+                    Toast.makeText(context, tr("已删除并释放空间", "File deleted"), Toast.LENGTH_SHORT).show()
                     reloadVideos()
                 } else {
-                    Toast.makeText(context, "删除失败，请检查所有文件管理权限", Toast.LENGTH_SHORT).show()
+                    Toast.makeText(context, tr("删除失败，请检查所有文件管理权限", "Delete failed · Check storage permission"), Toast.LENGTH_SHORT).show()
                 }
             }
         )

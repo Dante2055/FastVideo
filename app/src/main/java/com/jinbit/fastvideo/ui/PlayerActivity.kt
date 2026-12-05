@@ -128,10 +128,18 @@ class PlayerActivity : AppCompatActivity() {
 
     // Full-height right-side translucent playlist drawer
     private enum class PlaylistSortMode { NEWEST, LARGEST, NAME }
-    private enum class PlayLoopMode(val label: String, val hudDesc: String) {
-        SINGLE_LOOP("单循环", "单集循环播放"),
-        LIST_LOOP("列表循环", "按列表顺序循环连播"),
-        SHUFFLE_LOOP("随机循环", "全列表不重复随机循环")
+    private enum class PlayLoopMode(
+        private val labelZh: String,
+        private val labelEn: String,
+        private val descZh: String,
+        private val descEn: String
+    ) {
+        SINGLE_LOOP("单循环", "Single", "单集循环播放", "Repeat current video"),
+        LIST_LOOP("列表循环", "List Loop", "按列表顺序循环连播", "Play all in order"),
+        SHUFFLE_LOOP("随机循环", "Shuffle", "全列表不重复随机循环", "Non-repeating shuffle");
+
+        val label: String get() = tr(labelZh, labelEn)
+        val hudDesc: String get() = tr(descZh, descEn)
     }
     private lateinit var playlistScrim: FrameLayout
     private lateinit var playlistPanel: LinearLayout
@@ -209,13 +217,13 @@ class PlayerActivity : AppCompatActivity() {
 
         val rawUriStr = intent.getStringExtra(EXTRA_URI) ?: intent.dataString
         if (rawUriStr.isNullOrBlank()) {
-            Toast.makeText(this, "无效的视频地址", Toast.LENGTH_SHORT).show()
+            Toast.makeText(this, tr("无效的视频地址", "Invalid video URL"), Toast.LENGTH_SHORT).show()
             finish()
             return
         }
         val uriStr = sanitizeOnlineStreamUrl(rawUriStr)
         val title = intent.getStringExtra(EXTRA_TITLE).orEmpty().ifBlank {
-            Uri.parse(uriStr).lastPathSegment ?: "视频播放"
+            Uri.parse(uriStr).lastPathSegment ?: tr("视频播放", "Video")
         }
         val isHls = intent.getBooleanExtra(EXTRA_IS_HLS, uriStr.lowercase().contains(".m3u8"))
         isLocalFile = intent.getBooleanExtra(
@@ -347,7 +355,7 @@ class PlayerActivity : AppCompatActivity() {
         )
 
         btnErrorRetry = TextView(this).apply {
-            text = "↻ 网络波动，点击重试播放"
+            text = tr("↻ 网络波动，点击重试播放", "↻ Network error · Tap to retry")
             setTextColor(Color.WHITE)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
             typeface = Typeface.DEFAULT_BOLD
@@ -376,9 +384,9 @@ class PlayerActivity : AppCompatActivity() {
                 intArrayOf(0xD8000000.toInt(), Color.TRANSPARENT)
             )
         }
-        btnBack = pillButton("← 返回") { finish() }
+        btnBack = pillButton(tr("← 返回", "← Back")) { finish() }
         tvModeBadge = TextView(this).apply {
-            text = if (isLocalFile) "本地秒播" else "在线流式"
+            text = if (isLocalFile) tr("本地秒播", "Local") else tr("在线流式", "Stream")
             setTextColor(Color.WHITE)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
             typeface = Typeface.DEFAULT_BOLD
@@ -393,13 +401,13 @@ class PlayerActivity : AppCompatActivity() {
             ellipsize = TextUtils.TruncateAt.END
             setPadding(dp(10), 0, dp(10), 0)
         }
-        btnSpeed = pillButton("倍速 1x").apply {
+        btnSpeed = pillButton(tr("倍速 1x", "Speed 1x")).apply {
             background = roundedStrokeBg("#B8101815", "#22E58A", 16f, dp(1))
             setOnClickListener { toggleSpeedMenu() }
         }
-        btnDecoder = pillButton("硬解") { toggleDecoderMode() }
+        btnDecoder = pillButton(tr("硬解", "HW")) { toggleDecoderMode() }
         syncDecoderBtnUi()
-        btnRatio = pillButton("比例").apply {
+        btnRatio = pillButton(tr("比例", "Fit")).apply {
             background = roundedStrokeBg("#AA1A1F24", "#38FFFFFF", 16f, dp(1))
             setOnClickListener { toggleResizeMode() }
         }
@@ -417,7 +425,7 @@ class PlayerActivity : AppCompatActivity() {
             isLocked = !isLocked
             speedScrim.visibility = View.GONE
             if (isLocked) closePlaylistDrawer(showControlsAfter = false)
-            btnLock.text = if (isLocked) "🔒 已锁屏" else "🔓"
+            btnLock.text = if (isLocked) tr("🔒 已锁屏", "🔒 Locked") else "🔓"
             topBar.visibility = if (isLocked) View.GONE else View.VISIBLE
             bottomBar.visibility = if (isLocked) View.GONE else View.VISIBLE
             btnPlaylist.visibility = if (isLocked) View.GONE else View.VISIBLE
@@ -429,7 +437,7 @@ class PlayerActivity : AppCompatActivity() {
             }
         )
 
-        btnPlaylist = pillButton("☰ 列表").apply {
+        btnPlaylist = pillButton(tr("☰ 列表", "☰ List")).apply {
             background = roundedStrokeBg("#7A1C2228", "#55FFFFFF", 18f, dp(1))
             setPadding(dp(13), dp(8), dp(13), dp(8))
             setOnClickListener { openPlaylistDrawer() }
@@ -457,12 +465,12 @@ class PlayerActivity : AppCompatActivity() {
             gravity = Gravity.CENTER_VERTICAL
         }
 
-        btnPrevVideo = transportIconButton(TransportIconKind.PREV, "上一部") {
+        btnPrevVideo = transportIconButton(TransportIconKind.PREV, tr("上一部", "Previous")) {
             playPrevInPlaylist()
         }.apply {
             visibility = View.GONE
         }
-        btnNextVideo = transportIconButton(TransportIconKind.NEXT, "下一部") {
+        btnNextVideo = transportIconButton(TransportIconKind.NEXT, tr("下一部", "Next")) {
             playNextInPlaylist(manual = true)
         }.apply {
             visibility = View.GONE
@@ -514,7 +522,7 @@ class PlayerActivity : AppCompatActivity() {
             gravity = Gravity.CENTER_VERTICAL
             setPadding(0, dp(8), 0, 0)
         }
-        btnPlayPause = transportIconButton(TransportIconKind.PAUSE, "播放或暂停") {
+        btnPlayPause = transportIconButton(TransportIconKind.PAUSE, tr("播放或暂停", "Play or pause")) {
             togglePlayPause()
         }
         tvTimeCurrent = TextView(this).apply {
@@ -558,7 +566,7 @@ class PlayerActivity : AppCompatActivity() {
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
             setPadding(dp(6), 0, dp(8), 0)
         }
-        btnRotate = transportIconButton(TransportIconKind.ORIENTATION_COMBO, "切换横竖屏") {
+        btnRotate = transportIconButton(TransportIconKind.ORIENTATION_COMBO, tr("切换横竖屏", "Rotate screen")) {
             toggleOrientation()
         }
 
@@ -638,7 +646,7 @@ class PlayerActivity : AppCompatActivity() {
         val isPortrait = orientation == Configuration.ORIENTATION_PORTRAIT
         tvModeBadge.visibility = if (isPortrait) View.GONE else View.VISIBLE
         if (::btnBack.isInitialized) {
-            btnBack.text = if (isPortrait) "←" else "← 返回"
+            btnBack.text = if (isPortrait) "←" else tr("← 返回", "← Back")
             val padH = if (isPortrait) dp(9) else dp(11)
             for (b in listOf(btnBack, btnSpeed, btnDecoder, btnRatio)) {
                 b.setPadding(padH, dp(6), padH, dp(6))
@@ -804,14 +812,14 @@ class PlayerActivity : AppCompatActivity() {
                                 val delta = -dy / (v.height.coerceAtLeast(1) * 0.80f)
                                 val nextB = (startBrightness + delta).coerceIn(0.05f, 1.0f)
                                 window.attributes = window.attributes.apply { screenBrightness = nextB }
-                                centerHud.text = "☀ 亮度 ${(nextB * 100).toInt()}%"
+                                centerHud.text = tr("☀ 亮度 ${(nextB * 100).toInt()}%", "☀ Brightness ${(nextB * 100).toInt()}%")
                                 centerHud.visibility = View.VISIBLE
                             }
                             3 -> {
                                 val delta = -dy / (v.height.coerceAtLeast(1) * 0.80f)
                                 val nextV = (startVol + (delta * maxVol).toInt()).coerceIn(0, maxVol)
                                 audioManager.setStreamVolume(AudioManager.STREAM_MUSIC, nextV, 0)
-                                centerHud.text = "🔊 音量 ${(nextV * 100) / maxVol}%"
+                                centerHud.text = tr("🔊 音量 ${(nextV * 100) / maxVol}%", "🔊 Volume ${(nextV * 100) / maxVol}%")
                                 centerHud.visibility = View.VISIBLE
                             }
                         }
@@ -1036,8 +1044,8 @@ class PlayerActivity : AppCompatActivity() {
                         .removePrefix("c2.android.")
                         .removeSuffix(".decoder")
                     flashHud(
-                        if (isActualSw) "🖥 CPU 软解 ($shortCodec)"
-                        else "⚡ 骁龙硬解 ($shortCodec)"
+                        if (isActualSw) tr("🖥 CPU 软解 ($shortCodec)", "🖥 Software ($shortCodec)")
+                        else tr("⚡ 硬件解码 ($shortCodec)", "⚡ Hardware ($shortCodec)")
                     )
                 }
             }
@@ -1059,7 +1067,7 @@ class PlayerActivity : AppCompatActivity() {
                             exo.playWhenReady = true
                             exo.play()
                             val spdNote = if (normalSpeed > 1.01f) " · ${normalSpeed.toInt()}x" else ""
-                            flashHud("单循环重播$spdNote")
+                            flashHud(tr("单循环重播$spdNote", "Replaying$spdNote"))
                             return
                         }
                         PlayLoopMode.LIST_LOOP, PlayLoopMode.SHUFFLE_LOOP -> {
@@ -1099,7 +1107,7 @@ class PlayerActivity : AppCompatActivity() {
                 setControlsVisible(true)
                 Toast.makeText(
                     this@PlayerActivity,
-                    "播放受阻 (${error.errorCodeName})，可点屏幕中间重试",
+                    tr("播放受阻 (${error.errorCodeName})，可点屏幕中间重试", "Playback error (${error.errorCodeName}) · Tap center to retry"),
                     Toast.LENGTH_SHORT
                 ).show()
             }
@@ -1114,7 +1122,7 @@ class PlayerActivity : AppCompatActivity() {
             val resumeMs = DownloadRepository.getResumePosition(resumeKey)
             if (resumeMs > 5_000L) {
                 exo.seekTo(resumeMs)
-                flashHud("已恢复上次进度 ${StoragePaths.formatDurationSec(resumeMs / 1000L)}")
+                flashHud(tr("已恢复上次进度 ${StoragePaths.formatDurationSec(resumeMs / 1000L)}", "Resumed at ${StoragePaths.formatDurationSec(resumeMs / 1000L)}"))
             }
         }
         exo.prepare()
@@ -1133,11 +1141,11 @@ class PlayerActivity : AppCompatActivity() {
         if (!::btnSpeed.isInitialized) return
         if (isLongPressSpeed) {
             val lpSpd = DownloadRepository.getLongPressSpeed()
-            btnSpeed.text = "倍速 ${lpSpd}x"
+            btnSpeed.text = tr("倍速 ${lpSpd}x", "Speed ${lpSpd}x")
             btnSpeed.setTextColor(Color.parseColor("#22E58A"))
             btnSpeed.background = roundedStrokeBg("#D810221A", "#22E58A", 16f, dp(1))
         } else {
-            btnSpeed.text = "倍速 ${normalSpeed.toInt()}x"
+            btnSpeed.text = tr("倍速 ${normalSpeed.toInt()}x", "Speed ${normalSpeed.toInt()}x")
             btnSpeed.setTextColor(Color.WHITE)
             btnSpeed.background = roundedStrokeBg("#B8101815", "#22E58A", 16f, dp(1))
         }
@@ -1147,11 +1155,11 @@ class PlayerActivity : AppCompatActivity() {
         if (!::btnDecoder.isInitialized) return
         val isSw = actualSwOverride ?: useSoftwareDecoder
         if (isSw) {
-            btnDecoder.text = "软解"
+            btnDecoder.text = tr("软解", "SW")
             btnDecoder.setTextColor(Color.parseColor("#FFB547"))
             btnDecoder.background = roundedStrokeBg("#C0241A0E", "#FFB547", 16f, dp(1))
         } else {
-            btnDecoder.text = "硬解"
+            btnDecoder.text = tr("硬解", "HW")
             btnDecoder.setTextColor(Color.parseColor("#22E58A"))
             btnDecoder.background = roundedStrokeBg("#B8101815", "#18B368", 16f, dp(1))
         }
@@ -1200,7 +1208,7 @@ class PlayerActivity : AppCompatActivity() {
         for (spd in speedPresets) {
             val isCur = normalSpeed.toInt() == spd
             val item = TextView(this).apply {
-                text = if (isCur) "✓  ${spd}x 倍速" else "    ${spd}x 倍速"
+                text = if (isCur) tr("✓  ${spd}x 倍速", "✓  ${spd}x Speed") else tr("    ${spd}x 倍速", "    ${spd}x Speed")
                 setTextColor(if (isCur) Color.parseColor("#22E58A") else Color.WHITE)
                 setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
                 typeface = if (isCur) Typeface.DEFAULT_BOLD else Typeface.DEFAULT
@@ -1214,7 +1222,7 @@ class PlayerActivity : AppCompatActivity() {
                     applyEffectiveSpeed(normalSpeed)
                     syncSpeedBtnUi()
                     speedScrim.visibility = View.GONE
-                    flashHud("⚡ ${spd}x 倍速播放")
+                    flashHud(tr("⚡ ${spd}x 倍速播放", "⚡ ${spd}x Speed"))
                     scheduleAutoHide()
                 }
             }
@@ -1244,9 +1252,9 @@ class PlayerActivity : AppCompatActivity() {
         }
         playerView.resizeMode = currentResizeMode
         val name = when (currentResizeMode) {
-            AspectRatioFrameLayout.RESIZE_MODE_ZOOM -> "居中裁剪铺满"
-            AspectRatioFrameLayout.RESIZE_MODE_FILL -> "拉伸全屏"
-            else -> "原始比例适应"
+            AspectRatioFrameLayout.RESIZE_MODE_ZOOM -> tr("居中裁剪铺满", "Zoom to Crop")
+            AspectRatioFrameLayout.RESIZE_MODE_FILL -> tr("拉伸全屏", "Stretch to Fill")
+            else -> tr("原始比例适应", "Fit to Screen")
         }
         flashHud(name)
     }
@@ -1267,7 +1275,7 @@ class PlayerActivity : AppCompatActivity() {
             btnPlayPause.setImageDrawable(
                 createTransportVectorDrawable(if (playing) TransportIconKind.PAUSE else TransportIconKind.PLAY)
             )
-            btnPlayPause.contentDescription = if (playing) "暂停" else "播放"
+            btnPlayPause.contentDescription = if (playing) tr("暂停", "Pause") else tr("播放", "Play")
         }
     }
 
@@ -1323,7 +1331,7 @@ class PlayerActivity : AppCompatActivity() {
             gravity = Gravity.CENTER_VERTICAL
         }
         tvPlaylistHeaderTitle = TextView(this).apply {
-            text = "播放列表"
+            text = tr("播放列表", "Playlist")
             setTextColor(Color.WHITE)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 14.5f)
             typeface = Typeface.DEFAULT_BOLD
@@ -1357,7 +1365,7 @@ class PlayerActivity : AppCompatActivity() {
                 }
                 DownloadRepository.setPlayerLoopMode(playLoopMode.ordinal)
                 syncLoopModeChipUi()
-                flashHud("切换模式：${playLoopMode.label}（${playLoopMode.hudDesc}）")
+                flashHud(tr("切换模式：${playLoopMode.label}（${playLoopMode.hudDesc}）", "${playLoopMode.label} (${playLoopMode.hudDesc})"))
             }
         }
         syncLoopModeChipUi()
@@ -1384,7 +1392,7 @@ class PlayerActivity : AppCompatActivity() {
             setPadding(0, dp(8), 0, dp(8))
         }
         sortTabViews.clear()
-        val sortLabels = listOf("按最新", "按大小", "按名称")
+        val sortLabels = listOf(tr("按最新", "Newest"), tr("按大小", "Size"), tr("按名称", "Name"))
         sortLabels.forEachIndexed { idx, label ->
             val tab = TextView(this).apply {
                 text = label
@@ -1645,7 +1653,7 @@ class PlayerActivity : AppCompatActivity() {
             applyPlaylistSortAndRefresh(scrollToCurrent = false)
             if (openWhenLoaded) {
                 if (allLocalVideos.isEmpty()) {
-                    Toast.makeText(this@PlayerActivity, "当前列表暂无本地视频", Toast.LENGTH_SHORT).show()
+                    Toast.makeText(this@PlayerActivity, tr("当前列表暂无本地视频", "No local videos in current list"), Toast.LENGTH_SHORT).show()
                 } else {
                     openPlaylistDrawer()
                 }
@@ -1671,7 +1679,7 @@ class PlayerActivity : AppCompatActivity() {
         val curIdx = currentPlaylistIndex()
         val total = playlistItems.size
         if (::btnPlaylist.isInitialized) {
-            btnPlaylist.text = if (total > 0) "☰ 列表 ($total)" else "☰ 列表"
+            btnPlaylist.text = if (total > 0) tr("☰ 列表 ($total)", "☰ List ($total)") else tr("☰ 列表", "☰ List")
         }
         val showSkipBtns = total > 1 || (total == 1 && curIdx < 0)
         if (::btnPrevVideo.isInitialized) {
@@ -1682,9 +1690,9 @@ class PlayerActivity : AppCompatActivity() {
         }
         if (::tvPlaylistHeaderTitle.isInitialized) {
             tvPlaylistHeaderTitle.text = if (curIdx >= 0) {
-                "播放列表 (${curIdx + 1}/$total)"
+                tr("播放列表 (${curIdx + 1}/$total)", "Playlist (${curIdx + 1}/$total)")
             } else {
-                "播放列表 ($total)"
+                tr("播放列表 ($total)", "Playlist ($total)")
             }
         }
         playlistAdapter.notifyDataSetChanged()
@@ -1697,7 +1705,7 @@ class PlayerActivity : AppCompatActivity() {
 
     private fun playPrevInPlaylist() {
         if (playlistItems.isEmpty()) {
-            Toast.makeText(this, "播放列表暂无本地视频", Toast.LENGTH_SHORT).show()
+            Toast.makeText(this, tr("播放列表暂无本地视频", "Playlist is empty"), Toast.LENGTH_SHORT).show()
             return
         }
         // In Shuffle mode, step back through actual watched history first if available!
@@ -1709,18 +1717,18 @@ class PlayerActivity : AppCompatActivity() {
             }
             if (found != null) {
                 navHistoryCursor--
-                switchToLocalVideo(found, prefixTag = "⏮ 上一部", recordHistory = false)
+                switchToLocalVideo(found, prefixTag = tr("⏮ 上一部", "⏮ Prev"), recordHistory = false)
                 return
             }
         }
         val curIdx = currentPlaylistIndex()
         val prevIdx = if (curIdx > 0) curIdx - 1 else playlistItems.lastIndex
-        switchToLocalVideo(playlistItems[prevIdx], prefixTag = "⏮ 上一部")
+        switchToLocalVideo(playlistItems[prevIdx], prefixTag = tr("⏮ 上一部", "⏮ Prev"))
     }
 
     private fun playNextInPlaylist(manual: Boolean) {
         if (playlistItems.isEmpty()) {
-            Toast.makeText(this, "播放列表暂无本地视频", Toast.LENGTH_SHORT).show()
+            Toast.makeText(this, tr("播放列表暂无本地视频", "Playlist is empty"), Toast.LENGTH_SHORT).show()
             return
         }
         if (manual && playLoopMode == PlayLoopMode.SHUFFLE_LOOP && navHistoryCursor in 0 until navHistoryPaths.lastIndex) {
@@ -1731,7 +1739,7 @@ class PlayerActivity : AppCompatActivity() {
             }
             if (found != null) {
                 navHistoryCursor++
-                switchToLocalVideo(found, prefixTag = "随机下一部", recordHistory = false)
+                switchToLocalVideo(found, prefixTag = tr("随机下一部", "Shuffle Next"), recordHistory = false)
                 return
             }
         }
@@ -1756,18 +1764,18 @@ class PlayerActivity : AppCompatActivity() {
                 }.ifEmpty { playlistItems }
             }
             nextItem = pool.random()
-            tag = if (manual) "随机下一部" else "随机连播"
+            tag = if (manual) tr("随机下一部", "Shuffle Next") else tr("随机连播", "Shuffle")
         } else {
             val nextIdx = if (curIdx >= 0) (curIdx + 1) % playlistItems.size else 0
             nextItem = playlistItems[nextIdx]
-            tag = if (manual) "⏭ 下一部" else "⇄ 列表连播"
+            tag = if (manual) tr("⏭ 下一部", "⏭ Next") else tr("⇄ 列表连播", "⇄ Auto Next")
         }
         switchToLocalVideo(nextItem, prefixTag = tag)
     }
 
     private fun switchToLocalVideo(
         item: LocalVideoItem,
-        prefixTag: String = "▶ 切换播放",
+        prefixTag: String = tr("▶ 切换播放", "▶ Playing"),
         recordHistory: Boolean = true
     ) {
         val oldPlayer = player
@@ -1799,7 +1807,7 @@ class PlayerActivity : AppCompatActivity() {
         syncSpeedBtnUi()
         btnErrorRetry.visibility = View.GONE
 
-        tvModeBadge.text = "本地秒播"
+        tvModeBadge.text = tr("本地秒播", "Local")
         tvModeBadge.background = roundedBg("#18B368", 6f)
         tvTitle.text = item.name
 
@@ -1960,9 +1968,9 @@ class PlayerActivity : AppCompatActivity() {
             tvSubItem.text = when {
                 isPlayingNow -> {
                     val spd = if (normalSpeed > 1.01f) " · ${normalSpeed.toInt()}x" else ""
-                    "正在播放$spd · $sizeStr"
+                    tr("正在播放$spd · $sizeStr", "Playing$spd · $sizeStr")
                 }
-                resumeMs > 5_000L -> "$sizeStr · 已看 ${StoragePaths.formatDurationSec(resumeMs / 1000L)}"
+                resumeMs > 5_000L -> tr("$sizeStr · 已看 ${StoragePaths.formatDurationSec(resumeMs / 1000L)}", "$sizeStr · Watched ${StoragePaths.formatDurationSec(resumeMs / 1000L)}")
                 else -> sizeStr
             }
             tvSubItem.setTextColor(if (isPlayingNow) Color.parseColor("#8CE8BE") else Color.parseColor("#98A1AB"))

@@ -65,6 +65,7 @@ import com.jinbit.fastvideo.sniffer.HlsSniffer
 
 class BrowserViewController(
     private val context: Context,
+    private val onLanguageChanged: () -> Unit = {},
     private val onDownloadEnqueued: () -> Unit
 ) {
     companion object {
@@ -116,7 +117,7 @@ class BrowserViewController(
         var isHomeVisible: Boolean = true,
         var isLoading: Boolean = false,
         var currentUrl: String = "",
-        var currentTitle: String = "起始页",
+        var currentTitle: String = tr("起始页", "Start Page"),
         var pendingLoadUrl: String = "",
         var pageStartedForLoad: Boolean = false,
         var autoRetryCount: Int = 0,
@@ -187,6 +188,10 @@ class BrowserViewController(
     private lateinit var webContainer: FrameLayout
     private lateinit var startPageOverlay: ScrollView
     private lateinit var bookmarksGrid: GridLayout
+    private lateinit var tvHomeSubtitle: TextView
+    private lateinit var tvHomeBmTitle: TextView
+    private lateinit var tvHomeReorder: TextView
+    private lateinit var tvHomeAddBm: TextView
     private lateinit var floatingSniffBar: LinearLayout
     private lateinit var tvFloatingSniffText: TextView
     private var activeSniffSheet: SniffBottomSheet? = null
@@ -194,6 +199,15 @@ class BrowserViewController(
         if (::swipeRefresh.isInitialized && swipeRefresh.isRefreshing) {
             swipeRefresh.isRefreshing = false
         }
+    }
+
+    fun refreshLanguageTexts() {
+        urlInput.hint = tr("搜索或输入网址", "Search or enter URL")
+        tvHomeSubtitle.text = tr("网页视频嗅探 · 在线直接播放 · 多线程下载", "Ad-free video sniffer · Instant stream · Multi-thread download")
+        tvHomeBmTitle.text = tr("常用书签", "Bookmarks")
+        tvHomeReorder.text = tr("⇅ 排序管理", "⇅ Reorder")
+        tvHomeAddBm.text = tr("+ 添加书签", "+ Add")
+        syncActiveTabUi()
     }
 
     init {
@@ -217,7 +231,7 @@ class BrowserViewController(
             isFocusableInTouchMode = true
         }
 
-        val btnHome = toolbarVectorBtn(ToolbarIconKind.HOME, widthDp = 42, contentDesc = "主页") {
+        val btnHome = toolbarVectorBtn(ToolbarIconKind.HOME, widthDp = 42, contentDesc = tr("主页", "Home")) {
             dismissUrlInputAndKeyboard()
             val tab = currentTab() ?: return@toolbarVectorBtn
             tab.connectWatchdog?.let { mainHandler.removeCallbacks(it) }
@@ -241,7 +255,7 @@ class BrowserViewController(
         }
 
         urlInput = EditText(context).apply {
-            hint = "搜索或输入网址"
+            hint = tr("搜索或输入网址", "Search or enter URL")
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 14.5f)
             setTextColor(Color.parseColor("#1A1D1F"))
             setHintTextColor(Color.parseColor("#8A9099"))
@@ -281,7 +295,7 @@ class BrowserViewController(
         btnClearUrl = ImageView(context).apply {
             scaleType = ImageView.ScaleType.CENTER
             setImageDrawable(createToolbarVectorDrawable(ToolbarIconKind.CLEAR_INPUT))
-            contentDescription = "清空网址"
+            contentDescription = tr("清空网址", "Clear URL")
             visibility = View.GONE
             applyBorderlessRipple()
             setOnClickListener {
@@ -293,7 +307,7 @@ class BrowserViewController(
         btnReload = ImageView(context).apply {
             scaleType = ImageView.ScaleType.CENTER
             setImageDrawable(createAddressActionDrawable(AddressActionState.RELOAD))
-            contentDescription = "刷新网页"
+            contentDescription = tr("刷新网页", "Reload")
             applyBorderlessRipple()
             setOnClickListener {
                 when {
@@ -376,7 +390,7 @@ class BrowserViewController(
             addView(btnTabCount, FrameLayout.LayoutParams(dp(24), dp(24), Gravity.CENTER))
         }
 
-        btnMenu = toolbarVectorBtn(ToolbarIconKind.MORE_VERT, widthDp = 36, contentDesc = "更多菜单") {
+        btnMenu = toolbarVectorBtn(ToolbarIconKind.MORE_VERT, widthDp = 36, contentDesc = tr("更多菜单", "More menu")) {
             showBrowserMenu()
         }
 
@@ -443,7 +457,7 @@ class BrowserViewController(
             setOnClickListener { openSniffSheet() }
         }
         tvFloatingSniffText = TextView(context).apply {
-            text = "▶ 已嗅探到视频 · 点击选择清晰度播放 / 下载"
+            text = tr("▶ 已嗅探到视频 · 点击选择清晰度播放 / 下载", "▶ Video detected · Tap to play or download")
             setTextColor(Color.WHITE)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
             typeface = Typeface.DEFAULT_BOLD
@@ -516,9 +530,9 @@ class BrowserViewController(
             btnReload.rotation = 0f
             btnReload.setImageDrawable(createAddressActionDrawable(nextState))
             btnReload.contentDescription = when (nextState) {
-                AddressActionState.GO -> "前往网址"
-                AddressActionState.STOP -> "停止加载"
-                AddressActionState.RELOAD -> "刷新网页"
+                AddressActionState.GO -> tr("前往网址", "Go")
+                AddressActionState.STOP -> tr("停止加载", "Stop")
+                AddressActionState.RELOAD -> tr("刷新网页", "Reload")
             }
         }
     }
@@ -577,11 +591,11 @@ class BrowserViewController(
             })
         }
         val sub = TextView(context).apply {
-            text = "毫秒级视频嗅探 · 在线流式秒播 · 多档防风控极速下载"
+            text = tr("网页视频嗅探 · 在线直接播放 · 多线程下载", "Ad-free video sniffer · Instant stream · Multi-thread download")
             setTextColor(Color.parseColor("#6F767E"))
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
             setPadding(0, dp(6), 0, dp(28))
-        }
+        }.also { tvHomeSubtitle = it }
         col.addView(titleRow)
         col.addView(sub)
 
@@ -591,28 +605,28 @@ class BrowserViewController(
             setPadding(dp(4), 0, dp(4), dp(10))
         }
         bmHeader.addView(TextView(context).apply {
-            text = "常用书签"
+            text = tr("常用书签", "Bookmarks")
             setTextColor(Color.parseColor("#1A1D1F"))
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
             typeface = Typeface.DEFAULT_BOLD
-        }, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
+        }.also { tvHomeBmTitle = it }, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
 
         bmHeader.addView(TextView(context).apply {
-            text = "⇅ 排序管理"
+            text = tr("⇅ 排序管理", "⇅ Reorder")
             setTextColor(Color.parseColor("#6F767E"))
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.8f)
             setPadding(dp(8), dp(4), dp(12), dp(4))
             setOnClickListener { showBookmarksListDialog() }
-        })
+        }.also { tvHomeReorder = it })
 
         bmHeader.addView(TextView(context).apply {
-            text = "+ 添加书签"
+            text = tr("+ 添加书签", "+ Add")
             setTextColor(Color.parseColor("#18B368"))
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
             typeface = Typeface.DEFAULT_BOLD
             setPadding(dp(4), dp(4), dp(2), dp(4))
             setOnClickListener { showAddBookmarkDialog("", "") }
-        })
+        }.also { tvHomeAddBm = it })
         col.addView(bmHeader, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
 
         bookmarksGrid = GridLayout(context).apply {
@@ -1488,11 +1502,11 @@ class BrowserViewController(
                 if (durOrSize.isNotBlank()) add(durOrSize)
                 if (bestRes.isNotBlank()) add(bestRes)
             }.joinToString(" · ")
-            val varSuffix = if (top.variants.size > 1) " (${top.variants.size}清晰度)" else ""
+            val varSuffix = if (top.variants.size > 1) tr(" (${top.variants.size}清晰度)", " (${top.variants.size} qualities)") else ""
             tvFloatingSniffText.text = if (metaParts.isNotBlank()) {
-                "▶ 已嗅探 [$metaParts]$varSuffix · 播放/下载"
+                tr("▶ 已嗅探 [$metaParts]$varSuffix · 播放/下载", "▶ Detected [$metaParts]$varSuffix · Play/Save")
             } else {
-                "▶ 已嗅探到视频$varSuffix · 点击播放/下载"
+                tr("▶ 已嗅探到视频$varSuffix · 点击播放/下载", "▶ Video detected$varSuffix · Tap to Play/Save")
             }
             if (newlyFound && currentTab()?.isHomeVisible == false) {
                 floatingSniffBar.visibility = View.VISIBLE
@@ -1561,7 +1575,7 @@ class BrowserViewController(
                     only.isLoading = false
                     only.isHomeVisible = true
                     only.currentUrl = ""
-                    only.currentTitle = "起始页"
+                    only.currentTitle = tr("起始页", "Start Page")
                     only.sniffer.onPageReset("")
                     webProgressBar.visibility = View.GONE
                     syncActiveTabUi()
@@ -1620,7 +1634,7 @@ class BrowserViewController(
                 }
                 Toast.makeText(
                     context,
-                    if (enabled) "已开启广告与弹窗拦截" else "已关闭广告拦截",
+                    if (enabled) tr("已开启广告与弹窗拦截", "Ad blocker enabled") else tr("已关闭广告拦截", "Ad blocker disabled"),
                     Toast.LENGTH_SHORT
                 ).show()
             },
@@ -1628,13 +1642,14 @@ class BrowserViewController(
                 for (t in tabs) {
                     t.webView.clearCache(true)
                 }
-                Toast.makeText(context, "已清除网页缓存", Toast.LENGTH_SHORT).show()
+                Toast.makeText(context, tr("已清除网页缓存", "Web cache cleared"), Toast.LENGTH_SHORT).show()
             },
             onClearWebCacheQuietly = {
                 for (t in tabs) {
                     t.webView.clearCache(true)
                 }
-            }
+            },
+            onLanguageChanged = onLanguageChanged
         )
     }
 
@@ -1643,7 +1658,7 @@ class BrowserViewController(
             context = context,
             anchorView = topBar,
             initial = null,
-            dialogTitle = "添加书签",
+            dialogTitle = tr("添加书签", "Add Bookmark"),
             defaultTitle = defaultTitle,
             defaultUrl = defaultUrl
         ) { created ->
@@ -1651,7 +1666,7 @@ class BrowserViewController(
             list.add(created)
             DownloadRepository.saveBookmarks(list)
             refreshBookmarksGrid()
-            Toast.makeText(context, "书签已保存", Toast.LENGTH_SHORT).show()
+            Toast.makeText(context, tr("书签已保存", "Bookmark saved"), Toast.LENGTH_SHORT).show()
         }
     }
 

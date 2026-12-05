@@ -35,6 +35,7 @@ import android.widget.EditText
 import android.widget.FrameLayout
 import android.widget.ImageView
 import android.widget.LinearLayout
+import android.widget.ProgressBar
 import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
@@ -42,6 +43,8 @@ import androidx.appcompat.widget.SwitchCompat
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
+import androidx.lifecycle.LifecycleOwner
+import androidx.lifecycle.lifecycleScope
 import androidx.recyclerview.widget.ItemTouchHelper
 import androidx.recyclerview.widget.LinearLayoutManager
 import androidx.recyclerview.widget.RecyclerView
@@ -50,7 +53,13 @@ import com.jinbit.fastvideo.download.DownloadRepository
 import com.jinbit.fastvideo.model.BookmarkItem
 import com.jinbit.fastvideo.model.StoragePaths
 import com.jinbit.fastvideo.model.VideoFolderBucket
+import com.jinbit.fastvideo.net.AppUpdater
 import com.jinbit.fastvideo.sniffer.AdBlocker
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.launch
 import java.util.Collections
 
 object BrowserSheets {
@@ -59,7 +68,8 @@ object BrowserSheets {
         STAR, BOOKMARKS, SHIELD, BROOM, SETTINGS,
         THREADS, STREAM_MUX, SELF_HEAL, CHIP_DECODER, LOOP, SPEED_BOLT, FILTER, FOLDER,
         PIN_TOP, EDIT_PEN, DELETE_TRASH, DRAG_HANDLE, PLAY_TRIANGLE,
-        HOME_TAB, PLUS, CLOSE_X, BACK_CHEVRON, FORWARD_CHEVRON, BACK_ARROW, CHECK_MARK
+        HOME_TAB, PLUS, CLOSE_X, BACK_CHEVRON, FORWARD_CHEVRON, BACK_ARROW, CHECK_MARK,
+        INFO_CIRCLE, SHARE_NODES, GLOBE_LANG, UPDATE_SYNC
     }
 
     data class TabUiEntry(
@@ -253,7 +263,7 @@ object BrowserSheets {
             val backBtn = ImageView(context).apply {
                 scaleType = ImageView.ScaleType.CENTER
                 setImageDrawable(createSheetVectorDrawable(context, SheetIconKind.BACK_CHEVRON, Color.parseColor("#1A1D1F")))
-                contentDescription = "返回上一级"
+                contentDescription = tr("返回上一级", "Back")
                 applyBorderlessRipple(context)
                 setOnClickListener { session.pop() }
             }
@@ -301,7 +311,7 @@ object BrowserSheets {
             val btnClose = ImageView(context).apply {
                 scaleType = ImageView.ScaleType.CENTER
                 setImageDrawable(createSheetVectorDrawable(context, SheetIconKind.CLOSE_X, Color.parseColor("#8A939E")))
-                contentDescription = "关闭"
+                contentDescription = tr("关闭", "Close")
                 applyBorderlessRipple(context)
                 setOnClickListener { session.dismiss() }
             }
@@ -338,7 +348,7 @@ object BrowserSheets {
                 setPadding(dp(4, context), 0, dp(2, context), dp(10, context))
             }
             val tvTitle = TextView(context).apply {
-                text = "标签页"
+                text = tr("标签页", "Tabs")
                 setTextColor(Color.parseColor("#1A1D1F"))
                 setTextSize(TypedValue.COMPLEX_UNIT_SP, 15.5f)
                 typeface = Typeface.DEFAULT_BOLD
@@ -354,7 +364,7 @@ object BrowserSheets {
                 }
             }
             val btnCloseOthers = TextView(context).apply {
-                text = "关闭其它"
+                text = tr("关闭其它", "Close others")
                 setTextColor(Color.parseColor("#6F767E"))
                 setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
                 typeface = Typeface.DEFAULT_BOLD
@@ -384,7 +394,7 @@ object BrowserSheets {
                 )
                 addView(
                     TextView(context).apply {
-                        text = "新建"
+                        text = tr("新建", "New")
                         setTextColor(Color.WHITE)
                         setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
                         typeface = Typeface.DEFAULT_BOLD
@@ -493,7 +503,7 @@ object BrowserSheets {
                         gravity = Gravity.CENTER_VERTICAL
                     }
                     val tvTabTitle = TextView(context).apply {
-                        text = if (entry.isHome) "起始页" else entry.title.ifBlank { entry.url }
+                        text = if (entry.isHome) tr("起始页", "Start Page") else entry.title.ifBlank { entry.url }
                         setTextColor(Color.parseColor("#1A1D1F"))
                         setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.8f)
                         typeface = Typeface.DEFAULT_BOLD
@@ -503,7 +513,7 @@ object BrowserSheets {
                     titleLine.addView(tvTabTitle, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
                     if (entry.isActive) {
                         val activeTag = TextView(context).apply {
-                            text = "当前"
+                            text = tr("当前", "Active")
                             setTextColor(Color.parseColor("#18B368"))
                             setTextSize(TypedValue.COMPLEX_UNIT_SP, 10f)
                             typeface = Typeface.DEFAULT_BOLD
@@ -519,10 +529,10 @@ object BrowserSheets {
                     }
 
                     val subText = when {
-                        entry.isHome -> "常用书签与网址导航"
+                        entry.isHome -> tr("常用书签与网址导航", "Bookmarks & quick navigation")
                         entry.sniffCount > 0 -> {
                             val host = runCatching { android.net.Uri.parse(entry.url).host.orEmpty() }.getOrDefault("").ifBlank { entry.url }
-                            "已嗅探 ${entry.sniffCount} 个视频 · $host"
+                            tr("已嗅探 ${entry.sniffCount} 个视频 · $host", "${entry.sniffCount} videos detected · $host")
                         }
                         else -> entry.url
                     }
@@ -544,7 +554,7 @@ object BrowserSheets {
                         val btnClose = ImageView(context).apply {
                             scaleType = ImageView.ScaleType.CENTER
                             setImageDrawable(createSheetVectorDrawable(context, SheetIconKind.CLOSE_X, Color.parseColor("#8A939E")))
-                            contentDescription = "关闭标签页"
+                            contentDescription = tr("关闭标签页", "Close tab")
                             applyBorderlessRipple(context)
                             layoutParams = LinearLayout.LayoutParams(dp(34, context), dp(34, context))
                             setOnClickListener {
@@ -582,7 +592,8 @@ object BrowserSheets {
         onBookmarksChanged: () -> Unit,
         onAdBlockToggled: (Boolean) -> Unit,
         onClearWebCache: () -> Unit,
-        onClearWebCacheQuietly: () -> Unit
+        onClearWebCacheQuietly: () -> Unit,
+        onLanguageChanged: () -> Unit = {}
     ) {
         openPopoverSession(context, anchorView, initialWidthDp = 316) { session ->
             val col = LinearLayout(context).apply {
@@ -598,18 +609,18 @@ object BrowserSheets {
                     iconKind = SheetIconKind.STAR,
                     iconTint = "#F59E0B",
                     iconBg = "#FEF3C7",
-                    title = "收藏当前网页",
-                    subtitle = "保存到起始页常用书签",
+                    title = tr("收藏当前网页", "Bookmark This Page"),
+                    subtitle = tr("保存到起始页常用书签", "Save to start page bookmarks"),
                     trailingValue = null
                 ) {
                     if (!canBookmarkCurrentPage) {
-                        Toast.makeText(context, "请先打开一个网页再收藏", Toast.LENGTH_SHORT).show()
+                        Toast.makeText(context, tr("请先打开一个网页再收藏", "Open a webpage first to bookmark"), Toast.LENGTH_SHORT).show()
                     } else {
                         session.push(344, hasTextInput = true) { sub ->
                             buildEditBookmarkView(
                                 session = sub,
                                 initial = null,
-                                dialogTitle = "添加书签",
+                                dialogTitle = tr("添加书签", "Add Bookmark"),
                                 defaultTitle = currentTitle,
                                 defaultUrl = currentUrl
                             ) { created ->
@@ -617,7 +628,7 @@ object BrowserSheets {
                                 list.add(created)
                                 DownloadRepository.saveBookmarks(list)
                                 onBookmarksChanged()
-                                Toast.makeText(context, "书签已保存", Toast.LENGTH_SHORT).show()
+                                Toast.makeText(context, tr("书签已保存", "Bookmark saved"), Toast.LENGTH_SHORT).show()
                                 sub.dismiss()
                             }
                         }
@@ -632,9 +643,9 @@ object BrowserSheets {
                     iconKind = SheetIconKind.BOOKMARKS,
                     iconTint = "#3B82F6",
                     iconBg = "#DBEAFE",
-                    title = "管理书签与排序",
-                    subtitle = "拖拽排序、置顶、编辑或删除",
-                    trailingValue = "$bookmarkCount 个"
+                    title = tr("管理书签与排序", "Manage Bookmarks"),
+                    subtitle = tr("拖拽排序、置顶、编辑或删除", "Reorder, pin, edit, or delete"),
+                    trailingValue = tr("$bookmarkCount 个", "$bookmarkCount")
                 ) {
                     session.push(366) { sub ->
                         buildBookmarkManagerView(
@@ -653,8 +664,8 @@ object BrowserSheets {
                     iconKind = SheetIconKind.SHIELD,
                     iconTint = "#18B368",
                     iconBg = "#E6F8EE",
-                    title = "广告与弹窗拦截",
-                    subtitle = "屏蔽悬浮直播框与恶意跳转",
+                    title = tr("广告与弹窗拦截", "Block Ads & Popups"),
+                    subtitle = tr("屏蔽悬浮遮罩与诱导跳转", "Block floating overlays and redirects"),
                     checked = AdBlocker.enabled
                 ) { enabled ->
                     DownloadRepository.setAdBlockEnabled(enabled)
@@ -669,8 +680,8 @@ object BrowserSheets {
                     iconKind = SheetIconKind.BROOM,
                     iconTint = "#0EA5E9",
                     iconBg = "#E0F2FE",
-                    title = "清除网页缓存",
-                    subtitle = "释放图片与脚本缓存（保留视频）",
+                    title = tr("清除网页缓存", "Clear Web Cache"),
+                    subtitle = tr("释放图片与脚本缓存（保留视频）", "Free cached web data (keeps videos)"),
                     trailingValue = null
                 ) {
                     session.dismiss()
@@ -682,24 +693,60 @@ object BrowserSheets {
                 setBackgroundColor(Color.parseColor("#EEF2F6"))
             }, LinearLayout.LayoutParams(MATCH_PARENT, dp(5, context)))
 
-            val decLabel = if (DownloadRepository.isDefaultSoftwareDecoder()) "软解" else "硬解"
-            val muxLabel = if (DownloadRepository.isStreamDirectMuxEnabled()) "流式直写" else "合卷保断点"
+            val decLabel = if (DownloadRepository.isDefaultSoftwareDecoder()) tr("软解", "SW") else tr("硬解", "HW")
+            val muxLabel = if (DownloadRepository.isStreamDirectMuxEnabled()) tr("流式直写", "Direct") else tr("合卷保断点", "Resumable")
+            val thCount = DownloadRepository.threadCount.value
             col.addView(
                 buildActionRow(
                     context = context,
                     iconKind = SheetIconKind.SETTINGS,
                     iconTint = "#475569",
                     iconBg = "#F1F5F9",
-                    title = "设置中心",
-                    subtitle = "${DownloadRepository.threadCount.value}线程 · $muxLabel · $decLabel",
+                    title = tr("设置中心", "Settings"),
+                    subtitle = tr("${thCount}线程 · $muxLabel · $decLabel", "${thCount}T · $muxLabel · $decLabel"),
                     trailingValue = null
                 ) {
                     session.dismiss()
                     showSettingsPage(
                         context = context,
                         onAdBlockChanged = onAdBlockToggled,
-                        onClearWebCacheQuietly = onClearWebCacheQuietly
+                        onClearWebCacheQuietly = onClearWebCacheQuietly,
+                        onLanguageChanged = onLanguageChanged,
+                        onOpenUrl = onOpenUrl
                     )
+                }
+            )
+            col.addView(buildDivider(context))
+
+            val cachedUpd = AppUpdater.availableUpdate.value
+            val curVer = AppUpdater.getCurrentVersionName(context)
+            val aboutTrailing = if (cachedUpd != null) {
+                tr("有新版 ${cachedUpd.tagName}", "New ${cachedUpd.tagName}")
+            } else {
+                "v$curVer"
+            }
+            col.addView(
+                buildActionRow(
+                    context = context,
+                    iconKind = SheetIconKind.INFO_CIRCLE,
+                    iconTint = "#18B368",
+                    iconBg = "#E6F8EE",
+                    title = tr("关于 FastVideo", "About FastVideo"),
+                    subtitle = tr("版本更新与推荐给朋友", "Auto-update & recommend to friends"),
+                    trailingValue = aboutTrailing,
+                    onTrailingViewCreated = { tv ->
+                        if (cachedUpd == null) {
+                            tv.setTextColor(Color.parseColor("#7A828C"))
+                            tv.typeface = Typeface.DEFAULT
+                        }
+                    }
+                ) {
+                    session.push(342) { sub ->
+                        buildAboutFastVideoView(
+                            session = sub,
+                            onOpenUrl = onOpenUrl
+                        )
+                    }
                 }
             )
             col
@@ -713,7 +760,9 @@ object BrowserSheets {
     fun showSettingsPage(
         context: Context,
         onAdBlockChanged: (Boolean) -> Unit,
-        onClearWebCacheQuietly: () -> Unit
+        onClearWebCacheQuietly: () -> Unit,
+        onLanguageChanged: () -> Unit = {},
+        onOpenUrl: (String) -> Unit = {}
     ) {
         val pageDialog = Dialog(context, R.style.Theme_FastVideo)
         pageDialog.requestWindowFeature(Window.FEATURE_NO_TITLE)
@@ -731,7 +780,7 @@ object BrowserSheets {
         }
 
         val tvPageTitle = TextView(context).apply {
-            text = "设置中心"
+            text = tr("设置中心", "Settings")
             setTextColor(Color.parseColor("#1A1D1F"))
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 18f)
             typeface = Typeface.DEFAULT_BOLD
@@ -744,7 +793,7 @@ object BrowserSheets {
                 setColor(Color.parseColor("#EEF2F6"))
                 cornerRadius = dp(18, context).toFloat()
             }
-            contentDescription = "关闭"
+            contentDescription = tr("关闭", "Close")
             isClickable = true
             isFocusable = true
             setOnClickListener { pageDialog.dismiss() }
@@ -775,191 +824,260 @@ object BrowserSheets {
             setPadding(dp(14, context), dp(6, context), dp(14, context), dp(28, context))
         }
 
-        // Section 1: Download Engine
-        contentCol.addView(sectionHeader(context, "下载引擎"))
-        val dlCard = buildCardContainer(context)
+        fun rebuildSettingsContent() {
+            val savedScrollY = scroll.scrollY
+            tvPageTitle.text = tr("设置中心", "Settings")
+            btnClose.contentDescription = tr("关闭", "Close")
+            contentCol.removeAllViews()
 
-        val threadOpts = intArrayOf(1, 4, 8, 16, 24, 32)
-        val threadLabels = threadOpts.map { "$it" }
-        val curThreadIdx = threadOpts.indexOf(DownloadRepository.threadCount.value).let { if (it >= 0) it else 4 }
-        dlCard.addView(
-            buildSegmentedCapsuleRow(
+            // Section 1: Download Engine
+            contentCol.addView(sectionHeader(context, tr("下载引擎", "Download Engine")))
+            val dlCard = buildCardContainer(context)
+
+            val threadOpts = intArrayOf(1, 4, 8, 16, 24, 32)
+            val threadLabels = threadOpts.map { "$it" }
+            val curThreadIdx = threadOpts.indexOf(DownloadRepository.threadCount.value).let { if (it >= 0) it else 4 }
+            dlCard.addView(
+                buildSegmentedCapsuleRow(
+                    context = context,
+                    iconKind = SheetIconKind.THREADS,
+                    iconTint = "#18B368",
+                    iconBg = "#E6F8EE",
+                    title = tr("并发下载线程数", "Concurrent Threads"),
+                    subtitle = tr("日常推荐 24 线程 · 遇到网站限流可调至 1 线程", "24 recommended · switch to 1 if throttled"),
+                    options = threadLabels,
+                    initialIndex = curThreadIdx
+                ) { which ->
+                    DownloadRepository.setThreadCount(threadOpts[which])
+                }
+            )
+            dlCard.addView(buildDivider(context))
+
+            dlCard.addView(
+                buildSwitchRow(
+                    context = context,
+                    iconKind = SheetIconKind.STREAM_MUX,
+                    iconTint = "#2563EB",
+                    iconBg = "#DBEAFE",
+                    title = tr("流式直写封装", "Direct Stream Muxing"),
+                    subtitle = tr("开启：边下边写 MP4，下完直接出片（不保断点）；关闭：每 64 片打包暂存，支持断点续传", "On: write MP4 on the fly (no resume); Off: pack every 64 segments for pause/resume"),
+                    checked = DownloadRepository.isStreamDirectMuxEnabled()
+                ) { enabled ->
+                    DownloadRepository.setStreamDirectMuxEnabled(enabled)
+                }
+            )
+            dlCard.addView(buildDivider(context))
+
+            dlCard.addView(
+                buildSwitchRow(
+                    context = context,
+                    iconKind = SheetIconKind.SELF_HEAL,
+                    iconTint = "#D97706",
+                    iconBg = "#FEF3C7",
+                    title = tr("限流自动降速重试", "Rate-Limit Auto Retry"),
+                    subtitle = tr("遇到 HTTP 403/429 自动等待并降为 1~2 线程继续下载", "Cool down and retry with 1–2 threads on HTTP 403/429"),
+                    checked = DownloadRepository.isAutoRateLimitHealEnabled()
+                ) { enabled ->
+                    DownloadRepository.setAutoRateLimitHealEnabled(enabled)
+                }
+            )
+            contentCol.addView(dlCard)
+
+            // Section 2: Player Settings
+            contentCol.addView(sectionHeader(context, tr("播放器", "Player")))
+            val playerCard = buildCardContainer(context)
+
+            val isSwInit = DownloadRepository.isDefaultSoftwareDecoder()
+            playerCard.addView(
+                buildSegmentedCapsuleRow(
+                    context = context,
+                    iconKind = SheetIconKind.CHIP_DECODER,
+                    iconTint = "#7C3AED",
+                    iconBg = "#EDE9FE",
+                    title = tr("默认解码方式", "Default Decoder"),
+                    subtitle = tr("默认硬解更省电，遇到特殊编码画面异常时可切软解", "Hardware saves power; switch to software for unusual codecs"),
+                    options = listOf(tr("硬件解码", "Hardware"), tr("CPU 软解", "Software")),
+                    initialIndex = if (isSwInit) 1 else 0
+                ) { which ->
+                    DownloadRepository.setDefaultSoftwareDecoder(which == 1)
+                }
+            )
+            playerCard.addView(buildDivider(context))
+
+            val curLoopInit = DownloadRepository.getPlayerLoopMode().coerceIn(0, 2)
+            playerCard.addView(
+                buildSegmentedCapsuleRow(
+                    context = context,
+                    iconKind = SheetIconKind.LOOP,
+                    iconTint = "#0891B2",
+                    iconBg = "#CFFAFE",
+                    title = tr("默认连播模式", "Default Loop Mode"),
+                    subtitle = tr("本地视频播放结束后的衔接方式", "Playback behavior when a local video finishes"),
+                    options = listOf(tr("单循环", "Single"), tr("列表循环", "List Loop"), tr("随机循环", "Shuffle")),
+                    initialIndex = curLoopInit
+                ) { which ->
+                    DownloadRepository.setPlayerLoopMode(which)
+                }
+            )
+            playerCard.addView(buildDivider(context))
+
+            val lpSpeeds = intArrayOf(2, 3, 4, 6)
+            val curLpIdx = lpSpeeds.indexOf(DownloadRepository.getLongPressSpeed()).let { if (it >= 0) it else 1 }
+            playerCard.addView(
+                buildSegmentedCapsuleRow(
+                    context = context,
+                    iconKind = SheetIconKind.SPEED_BOLT,
+                    iconTint = "#EA580C",
+                    iconBg = "#FFEDD5",
+                    title = tr("长按屏幕快进倍速", "Hold-to-Boost Speed"),
+                    subtitle = tr("播放时按住画面触发的临时加速档位（默认 3x）", "Temporary speed while holding the screen (default 3x)"),
+                    options = lpSpeeds.map { "${it}x" },
+                    initialIndex = curLpIdx
+                ) { which ->
+                    DownloadRepository.setLongPressSpeed(lpSpeeds[which])
+                }
+            )
+            contentCol.addView(playerCard)
+
+            // Section 3: Browsing & Storage
+            contentCol.addView(sectionHeader(context, tr("浏览嗅探与存储", "Browser & Storage")))
+            val webCard = buildCardContainer(context)
+
+            webCard.addView(
+                buildSwitchRow(
+                    context = context,
+                    iconKind = SheetIconKind.SHIELD,
+                    iconTint = "#18B368",
+                    iconBg = "#E6F8EE",
+                    title = tr("网页广告与弹窗拦截", "Ad & Overlay Blocker"),
+                    subtitle = tr("拦截广告域名、悬浮遮罩与恶意跳转弹窗", "Block ad domains, floating overlays, and redirect popups"),
+                    checked = AdBlocker.enabled
+                ) { enabled ->
+                    DownloadRepository.setAdBlockEnabled(enabled)
+                    onAdBlockChanged(enabled)
+                }
+            )
+            webCard.addView(buildDivider(context))
+
+            webCard.addView(
+                buildSwitchRow(
+                    context = context,
+                    iconKind = SheetIconKind.FILTER,
+                    iconTint = "#0D9488",
+                    iconBg = "#CCFBF1",
+                    title = tr("过滤贴片短流", "Filter Short Promo Clips"),
+                    subtitle = tr("识别到正片后自动隐藏 ≤15 秒的预览短流", "Hide ≤15s preview streams once main video is detected"),
+                    checked = DownloadRepository.isShortClipFilterEnabled()
+                ) { enabled ->
+                    DownloadRepository.setShortClipFilterEnabled(enabled)
+                }
+            )
+            webCard.addView(buildDivider(context))
+
+            webCard.addView(
+                buildSwitchRow(
+                    context = context,
+                    iconKind = SheetIconKind.FOLDER,
+                    iconTint = "#3B82F6",
+                    iconBg = "#DBEAFE",
+                    title = tr("扫描隐藏与 .nomedia 目录", "Scan Hidden & .nomedia Folders"),
+                    subtitle = tr("在「所有视频」中收录隐藏目录与 .nomedia 文件夹", "Include hidden and .nomedia folders in All Videos"),
+                    checked = DownloadRepository.isScanHiddenDirsEnabled()
+                ) { enabled ->
+                    DownloadRepository.setScanHiddenDirsEnabled(enabled)
+                }
+            )
+            webCard.addView(buildDivider(context))
+
+            val cacheBytes = DownloadRepository.calculateReclaimableCacheBytes()
+            val cacheStrInit = if (cacheBytes > 1024L) StoragePaths.formatBytes(cacheBytes) else "0 KB"
+            var tvCacheTrailing: TextView? = null
+            val clearCacheRow = buildActionRow(
                 context = context,
-                iconKind = SheetIconKind.THREADS,
-                iconTint = "#18B368",
-                iconBg = "#E6F8EE",
-                title = "并发下载线程数",
-                subtitle = "多线程极速拉取 · 遇风控调至 1 线程，日常推荐 24 线程",
-                options = threadLabels,
-                initialIndex = curThreadIdx
-            ) { which ->
-                DownloadRepository.setThreadCount(threadOpts[which])
+                iconKind = SheetIconKind.BROOM,
+                iconTint = "#E11D48",
+                iconBg = "#FFE4E6",
+                title = tr("清理临时缓存", "Clear Temporary Cache"),
+                subtitle = tr("清理废弃分片与网页缓存（保留断点与已下载视频）", "Remove stale cache files (keeps videos & checkpoints)"),
+                trailingValue = cacheStrInit,
+                onTrailingViewCreated = { tvCacheTrailing = it }
+            ) {
+                val freed = DownloadRepository.clearReclaimableCache()
+                onClearWebCacheQuietly()
+                tvCacheTrailing?.text = "0 KB"
+                val msg = if (freed > 1024L) {
+                    tr("已清理缓存，释放 ${StoragePaths.formatBytes(freed)}", "Cleared ${StoragePaths.formatBytes(freed)} cache")
+                } else {
+                    tr("已清理网页与临时缓存", "Cache cleared")
+                }
+                Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
             }
-        )
-        dlCard.addView(buildDivider(context))
+            webCard.addView(clearCacheRow)
+            contentCol.addView(webCard)
 
-        dlCard.addView(
-            buildSwitchRow(
-                context = context,
-                iconKind = SheetIconKind.STREAM_MUX,
-                iconTint = "#2563EB",
-                iconBg = "#DBEAFE",
-                title = "流式直写封装",
-                subtitle = "开启：M3U8 边下边写 MP4，下完即成片（不保断点）；关闭：每 64 片合卷暂存，暂停或强退可断点续传",
-                checked = DownloadRepository.isStreamDirectMuxEnabled()
-            ) { enabled ->
-                DownloadRepository.setStreamDirectMuxEnabled(enabled)
-            }
-        )
-        dlCard.addView(buildDivider(context))
+            // Section 4: General & About
+            contentCol.addView(sectionHeader(context, tr("通用与关于", "General & About")))
+            val genCard = buildCardContainer(context)
 
-        dlCard.addView(
-            buildSwitchRow(
-                context = context,
-                iconKind = SheetIconKind.SELF_HEAL,
-                iconTint = "#D97706",
-                iconBg = "#FEF3C7",
-                title = "风控自动降速自愈",
-                subtitle = "下载中途遇 HTTP 403/429 自动冷却并降为 1~2 线程探路续传",
-                checked = DownloadRepository.isAutoRateLimitHealEnabled()
-            ) { enabled ->
-                DownloadRepository.setAutoRateLimitHealEnabled(enabled)
-            }
-        )
-        contentCol.addView(dlCard)
+            val langModes = arrayOf(I18n.LANG_SYSTEM, I18n.LANG_ZH, I18n.LANG_EN)
+            val curLangIdx = langModes.indexOf(DownloadRepository.getAppLanguage()).let { if (it >= 0) it else 0 }
+            genCard.addView(
+                buildSegmentedCapsuleRow(
+                    context = context,
+                    iconKind = SheetIconKind.GLOBE_LANG,
+                    iconTint = "#0284C7",
+                    iconBg = "#E0F2FE",
+                    title = tr("界面语言", "App Language"),
+                    subtitle = tr("默认跟随系统语言，也可手动指定中文或英文界面", "Follow system language or choose Chinese / English"),
+                    options = listOf(tr("跟随系统", "Auto"), "中文", "English"),
+                    initialIndex = curLangIdx
+                ) { which ->
+                    DownloadRepository.setAppLanguage(langModes[which])
+                    onLanguageChanged()
+                    rebuildSettingsContent()
+                }
+            )
+            genCard.addView(buildDivider(context))
 
-        // Section 2: Player Settings
-        contentCol.addView(sectionHeader(context, "播放器"))
-        val playerCard = buildCardContainer(context)
-
-        val isSwInit = DownloadRepository.isDefaultSoftwareDecoder()
-        playerCard.addView(
-            buildSegmentedCapsuleRow(
-                context = context,
-                iconKind = SheetIconKind.CHIP_DECODER,
-                iconTint = "#7C3AED",
-                iconBg = "#EDE9FE",
-                title = "默认解码方式",
-                subtitle = "默认硬解省电且高倍速流畅，遇特殊异常编码片源可切软解",
-                options = listOf("硬件解码", "CPU 软解"),
-                initialIndex = if (isSwInit) 1 else 0
-            ) { which ->
-                DownloadRepository.setDefaultSoftwareDecoder(which == 1)
-            }
-        )
-        playerCard.addView(buildDivider(context))
-
-        val curLoopInit = DownloadRepository.getPlayerLoopMode().coerceIn(0, 2)
-        playerCard.addView(
-            buildSegmentedCapsuleRow(
-                context = context,
-                iconKind = SheetIconKind.LOOP,
-                iconTint = "#0891B2",
-                iconBg = "#CFFAFE",
-                title = "默认连播模式",
-                subtitle = "本地视频播放结束后的自动衔接方式",
-                options = listOf("单循环", "列表循环", "随机循环"),
-                initialIndex = curLoopInit
-            ) { which ->
-                DownloadRepository.setPlayerLoopMode(which)
-            }
-        )
-        playerCard.addView(buildDivider(context))
-
-        val lpSpeeds = intArrayOf(2, 3, 4, 6)
-        val curLpIdx = lpSpeeds.indexOf(DownloadRepository.getLongPressSpeed()).let { if (it >= 0) it else 1 }
-        playerCard.addView(
-            buildSegmentedCapsuleRow(
-                context = context,
-                iconKind = SheetIconKind.SPEED_BOLT,
-                iconTint = "#EA580C",
-                iconBg = "#FFEDD5",
-                title = "长按屏幕快进倍速",
-                subtitle = "播放时按住画面触发的临时倍速档位（默认 3x）",
-                options = lpSpeeds.map { "${it}x" },
-                initialIndex = curLpIdx
-            ) { which ->
-                DownloadRepository.setLongPressSpeed(lpSpeeds[which])
-            }
-        )
-        contentCol.addView(playerCard)
-
-        // Section 3: Browsing & Storage
-        contentCol.addView(sectionHeader(context, "浏览嗅探与存储"))
-        val webCard = buildCardContainer(context)
-
-        webCard.addView(
-            buildSwitchRow(
-                context = context,
-                iconKind = SheetIconKind.SHIELD,
-                iconTint = "#18B368",
-                iconBg = "#E6F8EE",
-                title = "强力广告与直播框拦截",
-                subtitle = "屏蔽网页底部双格直播弹窗、透明劫持层与广告域名",
-                checked = AdBlocker.enabled
-            ) { enabled ->
-                DownloadRepository.setAdBlockEnabled(enabled)
-                onAdBlockChanged(enabled)
-            }
-        )
-        webCard.addView(buildDivider(context))
-
-        webCard.addView(
-            buildSwitchRow(
-                context = context,
-                iconKind = SheetIconKind.FILTER,
-                iconTint = "#0D9488",
-                iconBg = "#CCFBF1",
-                title = "自动过滤超短贴片预览",
-                subtitle = "嗅探到正片后自动剔除 ≤15 秒预览流",
-                checked = DownloadRepository.isShortClipFilterEnabled()
-            ) { enabled ->
-                DownloadRepository.setShortClipFilterEnabled(enabled)
-            }
-        )
-        webCard.addView(buildDivider(context))
-
-        webCard.addView(
-            buildSwitchRow(
-                context = context,
-                iconKind = SheetIconKind.FOLDER,
-                iconTint = "#3B82F6",
-                iconBg = "#DBEAFE",
-                title = "扫描隐藏与 .nomedia 目录",
-                subtitle = "在本地视频库「按文件夹 / 全部视频」中收录带 .nomedia 的私人目录",
-                checked = DownloadRepository.isScanHiddenDirsEnabled()
-            ) { enabled ->
-                DownloadRepository.setScanHiddenDirsEnabled(enabled)
-            }
-        )
-        webCard.addView(buildDivider(context))
-
-        val cacheBytes = DownloadRepository.calculateReclaimableCacheBytes()
-        val cacheStrInit = if (cacheBytes > 1024L) StoragePaths.formatBytes(cacheBytes) else "0 KB"
-        var tvCacheTrailing: TextView? = null
-        val clearCacheRow = buildActionRow(
-            context = context,
-            iconKind = SheetIconKind.BROOM,
-            iconTint = "#E11D48",
-            iconBg = "#FFE4E6",
-            title = "一键清理临时缓存",
-            subtitle = "清理废弃分片与网页缓存（保留断点与视频库）",
-            trailingValue = cacheStrInit,
-            onTrailingViewCreated = { tvCacheTrailing = it }
-        ) {
-            val freed = DownloadRepository.clearReclaimableCache()
-            onClearWebCacheQuietly()
-            tvCacheTrailing?.text = "0 KB"
-            val msg = if (freed > 1024L) {
-                "已清理缓存，释放 ${StoragePaths.formatBytes(freed)}"
+            val cachedUpd = AppUpdater.availableUpdate.value
+            val curVer = AppUpdater.getCurrentVersionName(context)
+            val aboutBadge = if (cachedUpd != null) {
+                tr("有新版 ${cachedUpd.tagName}", "New ${cachedUpd.tagName}")
             } else {
-                "已清理网页与临时缓存"
+                "v$curVer"
             }
-            Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
-        }
-        webCard.addView(clearCacheRow)
-        contentCol.addView(webCard)
+            genCard.addView(
+                buildActionRow(
+                    context = context,
+                    iconKind = SheetIconKind.INFO_CIRCLE,
+                    iconTint = "#18B368",
+                    iconBg = "#E6F8EE",
+                    title = tr("关于 FastVideo", "About FastVideo"),
+                    subtitle = tr("版本更新与推荐给朋友", "Check updates & recommend to friends"),
+                    trailingValue = aboutBadge,
+                    onTrailingViewCreated = { tv ->
+                        if (cachedUpd == null) {
+                            tv.setTextColor(Color.parseColor("#7A828C"))
+                            tv.typeface = Typeface.DEFAULT
+                        }
+                    }
+                ) {
+                    showAboutPopover(
+                        context = context,
+                        anchorView = null,
+                        onOpenUrl = { url ->
+                            pageDialog.dismiss()
+                            onOpenUrl(url)
+                        }
+                    )
+                }
+            )
+            contentCol.addView(genCard)
 
+            scroll.post { scroll.scrollTo(0, savedScrollY) }
+        }
+
+        rebuildSettingsContent()
         scroll.addView(contentCol, ViewGroup.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
         root.addView(scroll, LinearLayout.LayoutParams(MATCH_PARENT, 0, 1f))
 
@@ -993,6 +1111,410 @@ object BrowserSheets {
             }
         }
         pageDialog.show()
+    }
+
+    fun showAboutPopover(
+        context: Context,
+        anchorView: View?,
+        onOpenUrl: (String) -> Unit
+    ) {
+        openPopoverSession(context, anchorView, initialWidthDp = 342) { session ->
+            buildAboutFastVideoView(session, onOpenUrl)
+        }
+    }
+
+    fun showUpdatePromptPopover(
+        context: Context,
+        info: AppUpdater.ReleaseInfo,
+        onOpenUrl: (String) -> Unit
+    ) {
+        openPopoverSession(context, null, initialWidthDp = 342) { session ->
+            val scope = (context as? LifecycleOwner)?.lifecycleScope ?: CoroutineScope(SupervisorJob() + Dispatchers.Main)
+            var activeJob: Job? = null
+            session.dialog.setOnDismissListener { activeJob?.cancel() }
+
+            val outer = LinearLayout(context).apply {
+                orientation = LinearLayout.VERTICAL
+                setPadding(0, 0, 0, dp(12, context))
+            }
+            outer.addView(
+                buildPopoverHeader(
+                    context = context,
+                    session = session,
+                    title = tr("发现新版本 ${info.tagName}", "New Version ${info.tagName}")
+                )
+            )
+            outer.addView(View(context).apply {
+                setBackgroundColor(Color.parseColor("#F1F4F8"))
+            }, LinearLayout.LayoutParams(MATCH_PARENT, dp(1, context)))
+
+            val body = LinearLayout(context).apply {
+                orientation = LinearLayout.VERTICAL
+                setPadding(dp(14, context), dp(12, context), dp(14, context), 0)
+            }
+            val notesText = info.notes.ifBlank {
+                tr("包含性能优化与体验改进。", "Includes performance improvements and bug fixes.")
+            }
+            body.addView(TextView(context).apply {
+                text = notesText
+                setTextColor(Color.parseColor("#334155"))
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.8f)
+                maxLines = 7
+                ellipsize = TextUtils.TruncateAt.END
+            })
+
+            val progressWrap = LinearLayout(context).apply {
+                orientation = LinearLayout.VERTICAL
+                visibility = View.GONE
+                setPadding(0, dp(10, context), 0, 0)
+            }
+            val progressBar = ProgressBar(context, null, android.R.attr.progressBarStyleHorizontal).apply {
+                max = 100
+            }
+            val tvProg = TextView(context).apply {
+                setTextColor(Color.parseColor("#18B368"))
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
+                setPadding(0, dp(4, context), 0, 0)
+            }
+            progressWrap.addView(progressBar, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
+            progressWrap.addView(tvProg)
+            body.addView(progressWrap)
+
+            val sizeTag = if (info.apkSizeBytes > 0L) " (${StoragePaths.formatBytes(info.apkSizeBytes)})" else ""
+            lateinit var btnUpdateNow: TextView
+            btnUpdateNow = buildPillButton(
+                context,
+                tr("立即下载更新$sizeTag", "Update Now$sizeTag"),
+                bgHex = "#18B368",
+                textHex = "#FFFFFF"
+            ) {
+                if (activeJob?.isActive == true) return@buildPillButton
+                progressWrap.visibility = View.VISIBLE
+                btnUpdateNow.isEnabled = false
+                btnUpdateNow.alpha = 0.65f
+                tvProg.text = tr("正在连接下载...", "Connecting...")
+                activeJob = scope.launch {
+                    val res = AppUpdater.downloadUpdateApk(context, info) { dl, total ->
+                        launch(Dispatchers.Main) {
+                            val pct = if (total > 0L) ((dl * 100L) / total).toInt().coerceIn(0, 100) else 0
+                            progressBar.progress = pct
+                            val totalStr = if (total > 0L) " / ${StoragePaths.formatBytes(total)}" else ""
+                            tvProg.text = "$pct% · ${StoragePaths.formatBytes(dl)}$totalStr"
+                        }
+                    }
+                    btnUpdateNow.isEnabled = true
+                    btnUpdateNow.alpha = 1f
+                    res.onSuccess { apkFile ->
+                        session.dismiss()
+                        AppUpdater.installApk(context, apkFile)
+                    }.onFailure { err ->
+                        tvProg.setTextColor(Color.parseColor("#D9383A"))
+                        tvProg.text = tr("下载失败：${err.message}，可点击下方去网页下载", "Download failed: ${err.message}")
+                        btnUpdateNow.text = tr("在浏览器打开下载页", "Open Releases in Browser")
+                        btnUpdateNow.setOnClickListener {
+                            session.dismiss()
+                            onOpenUrl(info.htmlUrl)
+                        }
+                    }
+                }
+            }
+            body.addView(btnUpdateNow, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply {
+                topMargin = dp(12, context)
+            })
+
+            val btnLater = buildPillButton(
+                context,
+                tr("稍后提醒", "Later"),
+                bgHex = "#F1F3F6",
+                textHex = "#475569"
+            ) {
+                AppUpdater.markPromptDismissed(info.tagName)
+                session.dismiss()
+            }
+            body.addView(btnLater, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply {
+                topMargin = dp(8, context)
+            })
+
+            outer.addView(body)
+            outer
+        }
+    }
+
+    private fun buildAboutFastVideoView(
+        session: PopoverSession,
+        onOpenUrl: (String) -> Unit
+    ): View {
+        val context = session.context
+        val scope = (context as? LifecycleOwner)?.lifecycleScope ?: CoroutineScope(SupervisorJob() + Dispatchers.Main)
+        var activeJob: Job? = null
+        val curVer = AppUpdater.getCurrentVersionName(context)
+
+        val outer = LinearLayout(context).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(0, 0, 0, dp(8, context))
+        }
+        outer.addView(buildPopoverHeader(context, session, title = tr("关于 FastVideo", "About FastVideo")))
+        outer.addView(View(context).apply {
+            setBackgroundColor(Color.parseColor("#F1F4F8"))
+        }, LinearLayout.LayoutParams(MATCH_PARENT, dp(1, context)))
+
+        // App Hero Banner inside About
+        val heroBox = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(14, context), dp(12, context), dp(14, context), dp(10, context))
+        }
+        val iconFrame = FrameLayout(context).apply {
+            background = GradientDrawable().apply {
+                setColor(Color.parseColor("#0D1B14"))
+                cornerRadius = dp(12, context).toFloat()
+            }
+            clipToOutline = true
+            addView(
+                ImageView(context).apply {
+                    scaleType = ImageView.ScaleType.CENTER_CROP
+                    setImageResource(R.drawable.brand_hero_icon)
+                },
+                FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT)
+            )
+        }
+        heroBox.addView(iconFrame, LinearLayout.LayoutParams(dp(46, context), dp(46, context)))
+
+        val heroTextCol = LinearLayout(context).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(12, context), 0, 0, 0)
+        }
+        val nameRow = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        nameRow.addView(TextView(context).apply {
+            text = "FastVideo"
+            setTextColor(Color.parseColor("#1A1D1F"))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 16f)
+            typeface = Typeface.DEFAULT_BOLD
+        })
+        nameRow.addView(TextView(context).apply {
+            text = "v$curVer"
+            setTextColor(Color.parseColor("#18B368"))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
+            typeface = Typeface.DEFAULT_BOLD
+            setPadding(dp(7, context), dp(1, context), dp(7, context), dp(1, context))
+            background = GradientDrawable().apply {
+                setColor(Color.parseColor("#E6F8EE"))
+                cornerRadius = dp(8, context).toFloat()
+            }
+        }, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply {
+            leftMargin = dp(8, context)
+        })
+        heroTextCol.addView(nameRow)
+        heroTextCol.addView(TextView(context).apply {
+            text = tr("去广告视频嗅探 · 多线程下载 · 高倍速播放", "Ad-free sniffer · Multi-thread downloader · 8x player")
+            setTextColor(Color.parseColor("#6F767E"))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.2f)
+            setPadding(0, dp(2, context), 0, 0)
+        })
+        heroBox.addView(heroTextCol, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
+        outer.addView(heroBox)
+
+        // Expandable inline update card (shown when a newer version is available or downloading)
+        val updateCard = LinearLayout(context).apply {
+            orientation = LinearLayout.VERTICAL
+            visibility = View.GONE
+            setPadding(dp(12, context), dp(10, context), dp(12, context), dp(10, context))
+            background = GradientDrawable().apply {
+                setColor(Color.parseColor("#F2FBF6"))
+                cornerRadius = dp(12, context).toFloat()
+                setStroke(dp(1, context), Color.parseColor("#9CE5BF"))
+            }
+            layoutParams = LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply {
+                leftMargin = dp(12, context)
+                rightMargin = dp(12, context)
+                bottomMargin = dp(6, context)
+            }
+        }
+        val tvUpdTitle = TextView(context).apply {
+            setTextColor(Color.parseColor("#138A4E"))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.2f)
+            typeface = Typeface.DEFAULT_BOLD
+        }
+        val tvUpdNotes = TextView(context).apply {
+            setTextColor(Color.parseColor("#334155"))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.6f)
+            maxLines = 5
+            ellipsize = TextUtils.TruncateAt.END
+            setPadding(0, dp(4, context), 0, 0)
+        }
+        val updProgressBar = ProgressBar(context, null, android.R.attr.progressBarStyleHorizontal).apply {
+            max = 100
+            visibility = View.GONE
+        }
+        val tvUpdProg = TextView(context).apply {
+            setTextColor(Color.parseColor("#18B368"))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.2f)
+            visibility = View.GONE
+            setPadding(0, dp(3, context), 0, 0)
+        }
+        var boundRelease: AppUpdater.ReleaseInfo? = null
+        lateinit var btnInstallUpdate: TextView
+        btnInstallUpdate = buildPillButton(
+            context,
+            tr("立即下载更新", "Download & Install"),
+            bgHex = "#18B368",
+            textHex = "#FFFFFF"
+        ) {
+            val info = boundRelease ?: return@buildPillButton
+            if (activeJob?.isActive == true) return@buildPillButton
+            updProgressBar.visibility = View.VISIBLE
+            tvUpdProg.visibility = View.VISIBLE
+            tvUpdProg.setTextColor(Color.parseColor("#18B368"))
+            tvUpdProg.text = tr("正在下载更新包...", "Downloading update...")
+            btnInstallUpdate.isEnabled = false
+            btnInstallUpdate.alpha = 0.65f
+            activeJob = scope.launch {
+                val res = AppUpdater.downloadUpdateApk(context, info) { dl, total ->
+                    launch(Dispatchers.Main) {
+                        val pct = if (total > 0L) ((dl * 100L) / total).toInt().coerceIn(0, 100) else 0
+                        updProgressBar.progress = pct
+                        val totStr = if (total > 0L) " / ${StoragePaths.formatBytes(total)}" else ""
+                        tvUpdProg.text = "$pct% · ${StoragePaths.formatBytes(dl)}$totStr"
+                    }
+                }
+                btnInstallUpdate.isEnabled = true
+                btnInstallUpdate.alpha = 1f
+                res.onSuccess { apkFile ->
+                    session.dismiss()
+                    AppUpdater.installApk(context, apkFile)
+                }.onFailure { err ->
+                    tvUpdProg.setTextColor(Color.parseColor("#D9383A"))
+                    tvUpdProg.text = tr("下载失败 (${err.message})", "Download failed (${err.message})")
+                    btnInstallUpdate.text = tr("在浏览器打开下载页", "Open Releases in Browser")
+                    btnInstallUpdate.setOnClickListener {
+                        session.dismiss()
+                        onOpenUrl(info.htmlUrl)
+                    }
+                }
+            }
+        }
+
+        updateCard.addView(tvUpdTitle)
+        updateCard.addView(tvUpdNotes)
+        updateCard.addView(updProgressBar, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply {
+            topMargin = dp(8, context)
+        })
+        updateCard.addView(tvUpdProg)
+        updateCard.addView(btnInstallUpdate, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply {
+            topMargin = dp(8, context)
+        })
+        outer.addView(updateCard)
+
+        fun bindAvailableRelease(info: AppUpdater.ReleaseInfo) {
+            boundRelease = info
+            val sz = if (info.apkSizeBytes > 0L) " (${StoragePaths.formatBytes(info.apkSizeBytes)})" else ""
+            tvUpdTitle.text = tr("发现新版本 ${info.tagName}", "New version ${info.tagName} available")
+            tvUpdNotes.text = info.notes.ifBlank { tr("包含性能优化与问题修复。", "Performance improvements and fixes.") }
+            btnInstallUpdate.text = tr("立即下载更新$sz", "Update Now$sz")
+            updateCard.visibility = View.VISIBLE
+        }
+
+        AppUpdater.availableUpdate.value?.let { bindAvailableRelease(it) }
+
+        outer.addView(View(context).apply {
+            setBackgroundColor(Color.parseColor("#F1F4F8"))
+        }, LinearLayout.LayoutParams(MATCH_PARENT, dp(1, context)))
+
+        var tvCheckTrailing: TextView? = null
+        val checkRow = buildActionRow(
+            context = context,
+            iconKind = SheetIconKind.UPDATE_SYNC,
+            iconTint = "#18B368",
+            iconBg = "#E6F8EE",
+            title = tr("检查版本更新", "Check for Updates"),
+            subtitle = tr("连接 GitHub 获取最新正式版安装包", "Fetch latest signed APK from GitHub Releases"),
+            trailingValue = if (AppUpdater.availableUpdate.value != null) {
+                AppUpdater.availableUpdate.value!!.tagName
+            } else {
+                tr("检查", "Check")
+            },
+            onTrailingViewCreated = { tvCheckTrailing = it }
+        ) {
+            if (activeJob?.isActive == true) return@buildActionRow
+            tvCheckTrailing?.text = "..."
+            activeJob = scope.launch {
+                when (val res = AppUpdater.checkLatestRelease(context)) {
+                    is AppUpdater.CheckResult.UpdateAvailable -> {
+                        tvCheckTrailing?.text = res.info.tagName
+                        bindAvailableRelease(res.info)
+                    }
+                    is AppUpdater.CheckResult.UpToDate -> {
+                        tvCheckTrailing?.text = tr("已是最新", "Latest")
+                        Toast.makeText(
+                            context,
+                            tr("当前已是最新版本 (v${res.currentVersion})", "You're on the latest version (v${res.currentVersion})"),
+                            Toast.LENGTH_SHORT
+                        ).show()
+                    }
+                    is AppUpdater.CheckResult.Error -> {
+                        tvCheckTrailing?.text = tr("重试", "Retry")
+                        Toast.makeText(
+                            context,
+                            tr("检查更新失败：${res.message}", "Update check failed: ${res.message}"),
+                            Toast.LENGTH_SHORT
+                        ).show()
+                    }
+                }
+            }
+        }
+        outer.addView(checkRow)
+        outer.addView(buildDivider(context))
+
+        outer.addView(
+            buildSwitchRow(
+                context = context,
+                iconKind = SheetIconKind.SELF_HEAL,
+                iconTint = "#0D9488",
+                iconBg = "#CCFBF1",
+                title = tr("启动时自动检查更新", "Auto-Check Updates"),
+                subtitle = tr("有新版本时自动弹窗提醒，平时不打扰", "Prompt automatically when a new release is out"),
+                checked = DownloadRepository.isAutoCheckUpdateEnabled()
+            ) { enabled ->
+                DownloadRepository.setAutoCheckUpdateEnabled(enabled)
+            }
+        )
+        outer.addView(buildDivider(context))
+
+        outer.addView(
+            buildActionRow(
+                context = context,
+                iconKind = SheetIconKind.SHARE_NODES,
+                iconTint = "#2563EB",
+                iconBg = "#DBEAFE",
+                title = tr("推荐给朋友", "Recommend to Friends"),
+                subtitle = tr("分享项目链接给朋友", "Share project link with friends"),
+                trailingValue = null
+            ) {
+                session.dismiss()
+                AppUpdater.shareAppLink(context)
+            }
+        )
+        outer.addView(buildDivider(context))
+
+        outer.addView(
+            buildActionRow(
+                context = context,
+                iconKind = SheetIconKind.HOME_TAB,
+                iconTint = "#475569",
+                iconBg = "#F1F5F9",
+                title = tr("GitHub 开源主页", "GitHub Repository"),
+                subtitle = "Dante2055/FastVideo-Android",
+                trailingValue = null
+            ) {
+                session.dismiss()
+                onOpenUrl(AppUpdater.GITHUB_REPO_URL)
+            }
+        )
+
+        return outer
     }
 
     private fun buildSegmentedCapsuleRow(
@@ -1173,14 +1695,14 @@ object BrowserSheets {
         val opts = intArrayOf(1, 4, 8, 16, 24, 32)
         val labels = opts.map { n ->
             when (n) {
-                1 -> "1 线程顺序下载（防风控）"
-                24 -> "24 线程并发（推荐）"
-                else -> "$n 线程并发"
+                1 -> tr("1 线程顺序下载（防限流）", "1 Thread (Anti-throttle)")
+                24 -> tr("24 线程并发（推荐）", "24 Threads (Recommended)")
+                else -> tr("$n 线程并发", "$n Threads")
             }
         }
         val checked = opts.indexOf(DownloadRepository.threadCount.value).let { if (it >= 0) it else -1 }
         openPopoverSession(context, anchorView, initialWidthDp = 308) { session ->
-            buildSingleChoiceView(session, "M3U8 并发下载线程", labels, checked) { which ->
+            buildSingleChoiceView(session, tr("并发下载线程数", "Concurrent Threads"), labels, checked) { which ->
                 DownloadRepository.setThreadCount(opts[which])
             }
         }
@@ -1219,7 +1741,7 @@ object BrowserSheets {
         context: Context,
         anchorView: View,
         initial: BookmarkItem?,
-        dialogTitle: String = if (initial == null) "添加书签" else "编辑书签",
+        dialogTitle: String = if (initial == null) tr("添加书签", "Add Bookmark") else tr("编辑书签", "Edit Bookmark"),
         defaultTitle: String = initial?.title.orEmpty(),
         defaultUrl: String = initial?.url.orEmpty(),
         onSaved: (BookmarkItem) -> Unit
@@ -1291,16 +1813,16 @@ object BrowserSheets {
             }
 
             if (idx > 0) {
-                outer.addView(quickItem(SheetIconKind.PIN_TOP, "#18B368", "#E6F8EE", "置顶到第一位") {
+                outer.addView(quickItem(SheetIconKind.PIN_TOP, "#18B368", "#E6F8EE", tr("置顶到第一位", "Pin to Top")) {
                     val next = items.toMutableList()
                     val moved = next.removeAt(idx)
                     next.add(0, moved)
                     DownloadRepository.saveBookmarks(next)
                     onBookmarksChanged()
-                    Toast.makeText(context, "已置顶：${item.title}", Toast.LENGTH_SHORT).show()
+                    Toast.makeText(context, tr("已置顶：${item.title}", "Pinned: ${item.title}"), Toast.LENGTH_SHORT).show()
                     session.dismiss()
                 })
-                outer.addView(quickItem(SheetIconKind.BACK_CHEVRON, "#3B82F6", "#DBEAFE", "前移一位") {
+                outer.addView(quickItem(SheetIconKind.BACK_CHEVRON, "#3B82F6", "#DBEAFE", tr("前移一位", "Move Left")) {
                     val next = items.toMutableList()
                     Collections.swap(next, idx, idx - 1)
                     DownloadRepository.saveBookmarks(next)
@@ -1309,7 +1831,7 @@ object BrowserSheets {
                 })
             }
             if (idx < items.lastIndex) {
-                outer.addView(quickItem(SheetIconKind.FORWARD_CHEVRON, "#3B82F6", "#DBEAFE", "后移一位") {
+                outer.addView(quickItem(SheetIconKind.FORWARD_CHEVRON, "#3B82F6", "#DBEAFE", tr("后移一位", "Move Right")) {
                     val next = items.toMutableList()
                     Collections.swap(next, idx, idx + 1)
                     DownloadRepository.saveBookmarks(next)
@@ -1318,7 +1840,7 @@ object BrowserSheets {
                 })
             }
 
-            outer.addView(quickItem(SheetIconKind.EDIT_PEN, "#475569", "#F1F5F9", "编辑名称或网址") {
+            outer.addView(quickItem(SheetIconKind.EDIT_PEN, "#475569", "#F1F5F9", tr("编辑名称或网址", "Edit Bookmark")) {
                 session.push(344, hasTextInput = true) { sub ->
                     buildEditBookmarkView(sub, item) { updated ->
                         val cur = DownloadRepository.getBookmarks().toMutableList()
@@ -1332,26 +1854,26 @@ object BrowserSheets {
                 }
             })
 
-            outer.addView(quickItem(SheetIconKind.BOOKMARKS, "#0EA5E9", "#E0F2FE", "打开拖拽自由排序") {
+            outer.addView(quickItem(SheetIconKind.BOOKMARKS, "#0EA5E9", "#E0F2FE", tr("打开拖拽自由排序", "Reorder All Bookmarks")) {
                 session.push(366) { sub ->
                     buildBookmarkManagerView(sub, onOpenUrl = onOpenUrl, onBookmarksChanged = onBookmarksChanged)
                 }
             })
 
-            outer.addView(quickItem(SheetIconKind.DELETE_TRASH, "#E11D48", "#FFE4E6", "删除该书签", danger = true) {
+            outer.addView(quickItem(SheetIconKind.DELETE_TRASH, "#E11D48", "#FFE4E6", tr("删除该书签", "Delete Bookmark"), danger = true) {
                 session.push(316) { sub ->
                     buildConfirmView(
                         session = sub,
-                        title = "删除书签",
-                        message = "确定要删除书签「${item.title}」吗？",
-                        confirmLabel = "删除"
+                        title = tr("删除书签", "Delete Bookmark"),
+                        message = tr("确定要删除书签「${item.title}」吗？", "Delete bookmark \"${item.title}\"?"),
+                        confirmLabel = tr("删除", "Delete")
                     ) {
                         val cur = DownloadRepository.getBookmarks().toMutableList()
                         if (idx in cur.indices) {
                             cur.removeAt(idx)
                             DownloadRepository.saveBookmarks(cur)
                             onBookmarksChanged()
-                            Toast.makeText(context, "已删除：${item.title}", Toast.LENGTH_SHORT).show()
+                            Toast.makeText(context, tr("已删除：${item.title}", "Deleted: ${item.title}"), Toast.LENGTH_SHORT).show()
                         }
                         sub.dismiss()
                     }
@@ -1393,7 +1915,7 @@ object BrowserSheets {
             )
             addView(
                 TextView(context).apply {
-                    text = "新增"
+                    text = tr("新增", "Add")
                     setTextColor(Color.WHITE)
                     setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
                     typeface = Typeface.DEFAULT_BOLD
@@ -1406,14 +1928,14 @@ object BrowserSheets {
             buildPopoverHeader(
                 context = context,
                 session = session,
-                title = "管理书签",
+                title = tr("管理书签", "Bookmarks"),
                 badgeText = "${data.size}",
                 trailingExtraView = btnAddPill
             )
         )
 
         outer.addView(TextView(context).apply {
-            text = "按住右侧 ≡ 上下拖动排序 · 点击书签直接访问"
+            text = tr("按住右侧 ≡ 上下拖动排序 · 点击书签直接访问", "Drag ≡ to reorder · Tap bookmark to open")
             setTextColor(Color.parseColor("#7A828C"))
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
             setPadding(dp(14, context), 0, dp(14, context), dp(8, context))
@@ -1424,7 +1946,7 @@ object BrowserSheets {
         }, LinearLayout.LayoutParams(MATCH_PARENT, dp(1, context)))
 
         val emptyView = TextView(context).apply {
-            text = "暂无书签，点击右上角「+ 新增」添加"
+            text = tr("暂无书签，点击右上角「+ 新增」添加", "No bookmarks yet · Tap + Add above")
             setTextColor(Color.parseColor("#8A9099"))
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
             gravity = Gravity.CENTER
@@ -1578,7 +2100,7 @@ object BrowserSheets {
                         notifyItemRangeChanged(0, pos + 1)
                         rv.scrollToPosition(0)
                         persistNow()
-                        Toast.makeText(context, "已置顶：${moved.title}", Toast.LENGTH_SHORT).show()
+                        Toast.makeText(context, tr("已置顶：${moved.title}", "Pinned: ${moved.title}"), Toast.LENGTH_SHORT).show()
                     }
                 }
 
@@ -1607,9 +2129,9 @@ object BrowserSheets {
                         session.push(316) { sub ->
                             buildConfirmView(
                                 session = sub,
-                                title = "删除书签",
-                                message = "确定删除「${target.title}」吗？",
-                                confirmLabel = "删除"
+                                title = tr("删除书签", "Delete Bookmark"),
+                                message = tr("确定删除「${target.title}」吗？", "Delete \"${target.title}\"?"),
+                                confirmLabel = tr("删除", "Delete")
                             ) {
                                 val list = DownloadRepository.getBookmarks().toMutableList()
                                 if (pos in list.indices) {
@@ -1718,7 +2240,7 @@ object BrowserSheets {
     private fun buildEditBookmarkView(
         session: PopoverSession,
         initial: BookmarkItem?,
-        dialogTitle: String = if (initial == null) "添加书签" else "编辑书签",
+        dialogTitle: String = if (initial == null) tr("添加书签", "Add Bookmark") else tr("编辑书签", "Edit Bookmark"),
         defaultTitle: String = initial?.title.orEmpty(),
         defaultUrl: String = initial?.url.orEmpty(),
         onSaved: (BookmarkItem) -> Unit
@@ -1757,8 +2279,8 @@ object BrowserSheets {
             }
         }
 
-        val etTitle = styledField("书签名称（例如：Bilibili）", defaultTitle)
-        val etUrl = styledField("网址 (https://...)", defaultUrl)
+        val etTitle = styledField(tr("书签名称（例如：Bilibili）", "Title (e.g. YouTube)"), defaultTitle)
+        val etUrl = styledField(tr("网址 (https://...)", "URL (https://...)"), defaultUrl)
         body.addView(etTitle, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
         body.addView(etUrl, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply {
             topMargin = dp(10, context)
@@ -1769,14 +2291,14 @@ object BrowserSheets {
             gravity = Gravity.END
             setPadding(0, dp(14, context), 0, 0)
         }
-        val btnCancel = buildPillButton(context, "取消", bgHex = "#F1F3F6", textHex = "#475569") {
+        val btnCancel = buildPillButton(context, tr("取消", "Cancel"), bgHex = "#F1F3F6", textHex = "#475569") {
             session.pop()
         }
-        val btnSave = buildPillButton(context, "保存", bgHex = "#18B368", textHex = "#FFFFFF") {
+        val btnSave = buildPillButton(context, tr("保存", "Save"), bgHex = "#18B368", textHex = "#FFFFFF") {
             val t = etTitle.text?.toString()?.trim().orEmpty()
             val u = etUrl.text?.toString()?.trim().orEmpty()
             if (u.isBlank()) {
-                Toast.makeText(context, "请输入网址", Toast.LENGTH_SHORT).show()
+                Toast.makeText(context, tr("请输入网址", "Please enter a URL"), Toast.LENGTH_SHORT).show()
                 return@buildPillButton
             }
             val normalizedUrl = if (u.startsWith("http://") || u.startsWith("https://")) u else "https://$u"
@@ -1797,7 +2319,7 @@ object BrowserSheets {
         title: String,
         initialValue: String,
         hintText: String,
-        confirmLabel: String = "保存",
+        confirmLabel: String = tr("保存", "Save"),
         onSave: (String) -> Unit
     ): View {
         val context = session.context
@@ -1837,13 +2359,13 @@ object BrowserSheets {
             orientation = LinearLayout.HORIZONTAL
             setPadding(0, dp(14, context), 0, 0)
         }
-        val btnCancel = buildPillButton(context, "取消", bgHex = "#F1F3F6", textHex = "#475569") {
+        val btnCancel = buildPillButton(context, tr("取消", "Cancel"), bgHex = "#F1F3F6", textHex = "#475569") {
             session.pop()
         }
         val btnSave = buildPillButton(context, confirmLabel, bgHex = "#18B368", textHex = "#FFFFFF") {
             val v = et.text?.toString()?.trim().orEmpty()
             if (v.isBlank()) {
-                Toast.makeText(context, "名称不能为空", Toast.LENGTH_SHORT).show()
+                Toast.makeText(context, tr("名称不能为空", "Name cannot be empty"), Toast.LENGTH_SHORT).show()
                 return@buildPillButton
             }
             onSave(v)
@@ -1914,30 +2436,30 @@ object BrowserSheets {
                 }
             }
 
-            outer.addView(itemRow(SheetIconKind.PLAY_TRIANGLE, "#18B368", "#E6F8EE", "立即播放") {
+            outer.addView(itemRow(SheetIconKind.PLAY_TRIANGLE, "#18B368", "#E6F8EE", tr("立即播放", "Play Now")) {
                 session.dismiss()
                 onPlay()
             })
-            outer.addView(itemRow(SheetIconKind.EDIT_PEN, "#475569", "#F1F5F9", "重命名文件") {
+            outer.addView(itemRow(SheetIconKind.EDIT_PEN, "#475569", "#F1F5F9", tr("重命名文件", "Rename File")) {
                 session.push(332, hasTextInput = true) { sub ->
                     buildSingleInputView(
                         session = sub,
-                        title = "重命名视频",
+                        title = tr("重命名视频", "Rename Video"),
                         initialValue = videoName,
-                        hintText = "输入新视频名称"
+                        hintText = tr("输入新视频名称", "Enter new video name")
                     ) { newName ->
                         onRename(newName)
                         sub.dismiss()
                     }
                 }
             })
-            outer.addView(itemRow(SheetIconKind.DELETE_TRASH, "#E11D48", "#FFE4E6", "删除本地文件", danger = true) {
+            outer.addView(itemRow(SheetIconKind.DELETE_TRASH, "#E11D48", "#FFE4E6", tr("删除本地文件", "Delete File"), danger = true) {
                 session.push(324) { sub ->
                     buildConfirmView(
                         session = sub,
-                        title = "确认删除视频",
-                        message = "确定从手机彻底删除该文件（释放 $fileSizeLabel）吗？\n\n$fileDisplayName",
-                        confirmLabel = "彻底删除"
+                        title = tr("确认删除视频", "Delete Video"),
+                        message = tr("确定从手机彻底删除该文件（释放 $fileSizeLabel）吗？\n\n$fileDisplayName", "Permanently delete this file ($fileSizeLabel)?\n\n$fileDisplayName"),
+                        confirmLabel = tr("彻底删除", "Delete")
                     ) {
                         onDelete()
                         sub.dismiss()
@@ -2000,25 +2522,25 @@ object BrowserSheets {
             }
 
             if (originUrl.isNotBlank()) {
-                outer.addView(itemRow(SheetIconKind.HOME_TAB, "#18B368", "#E6F8EE", "打开来源网页") {
+                outer.addView(itemRow(SheetIconKind.HOME_TAB, "#18B368", "#E6F8EE", tr("打开来源网页", "Open Source Page")) {
                     session.dismiss()
                     onOpenOrigin()
                 })
-                outer.addView(itemRow(SheetIconKind.BOOKMARKS, "#2563EB", "#DBEAFE", "复制来源链接") {
+                outer.addView(itemRow(SheetIconKind.BOOKMARKS, "#2563EB", "#DBEAFE", tr("复制来源链接", "Copy Source Link")) {
                     val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
                     cm?.setPrimaryClip(ClipData.newPlainText("FastVideo Source URL", originUrl))
-                    Toast.makeText(context, "已复制来源链接", Toast.LENGTH_SHORT).show()
+                    Toast.makeText(context, tr("已复制来源链接", "Source link copied"), Toast.LENGTH_SHORT).show()
                     session.dismiss()
                 })
             }
 
-            outer.addView(itemRow(SheetIconKind.DELETE_TRASH, "#E11D48", "#FFE4E6", "删除下载项", danger = true) {
+            outer.addView(itemRow(SheetIconKind.DELETE_TRASH, "#E11D48", "#FFE4E6", tr("删除下载项", "Delete Task"), danger = true) {
                 session.push(324) { sub ->
                     val subOuter = LinearLayout(context).apply {
                         orientation = LinearLayout.VERTICAL
                         setPadding(0, 0, 0, dp(12, context))
                     }
-                    subOuter.addView(buildPopoverHeader(context, sub, title = "删除下载项"))
+                    subOuter.addView(buildPopoverHeader(context, sub, title = tr("删除下载项", "Delete Task")))
                     subOuter.addView(View(context).apply {
                         setBackgroundColor(Color.parseColor("#F1F4F8"))
                     }, LinearLayout.LayoutParams(MATCH_PARENT, dp(1, context)))
@@ -2027,12 +2549,12 @@ object BrowserSheets {
                         setPadding(dp(14, context), dp(12, context), dp(14, context), 0)
                     }
                     body.addView(TextView(context).apply {
-                        text = "要同时删除手机存储中的视频文件吗？\n$taskTitle"
+                        text = tr("要同时删除手机存储中的视频文件吗？\n$taskTitle", "Also delete the local video file from storage?\n$taskTitle")
                         setTextColor(Color.parseColor("#334155"))
                         setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.4f)
                     })
                     body.addView(
-                        buildPillButton(context, "连文件一起删", bgHex = "#EF4444", textHex = "#FFFFFF") {
+                        buildPillButton(context, tr("连文件一起删", "Delete Task & File"), bgHex = "#EF4444", textHex = "#FFFFFF") {
                             onDeleteWithFile()
                             sub.dismiss()
                         },
@@ -2043,14 +2565,14 @@ object BrowserSheets {
                         setPadding(0, dp(8, context), 0, 0)
                     }
                     secondRow.addView(
-                        buildPillButton(context, "仅移除记录", bgHex = "#EEF2F6", textHex = "#334155") {
+                        buildPillButton(context, tr("仅移除记录", "Remove Record Only"), bgHex = "#EEF2F6", textHex = "#334155") {
                             onRemoveRecordOnly()
                             sub.dismiss()
                         },
                         LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f).apply { rightMargin = dp(8, context) }
                     )
                     secondRow.addView(
-                        buildPillButton(context, "取消", bgHex = "#F8FAFC", textHex = "#64748B") {
+                        buildPillButton(context, tr("取消", "Cancel"), bgHex = "#F8FAFC", textHex = "#64748B") {
                             sub.pop()
                         },
                         LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f)
@@ -2076,7 +2598,7 @@ object BrowserSheets {
                 orientation = LinearLayout.VERTICAL
                 setPadding(0, 0, 0, dp(12, context))
             }
-            outer.addView(buildPopoverHeader(context, session, title = "删除下载项"))
+            outer.addView(buildPopoverHeader(context, session, title = tr("删除下载项", "Delete Task")))
             outer.addView(View(context).apply {
                 setBackgroundColor(Color.parseColor("#F1F4F8"))
             }, LinearLayout.LayoutParams(MATCH_PARENT, dp(1, context)))
@@ -2086,13 +2608,13 @@ object BrowserSheets {
                 setPadding(dp(14, context), dp(12, context), dp(14, context), 0)
             }
             body.addView(TextView(context).apply {
-                text = "要同时删除手机存储中的视频文件吗？\n$taskTitle"
+                text = tr("要同时删除手机存储中的视频文件吗？\n$taskTitle", "Also delete the local video file from storage?\n$taskTitle")
                 setTextColor(Color.parseColor("#334155"))
                 setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.4f)
             })
 
             body.addView(
-                buildPillButton(context, "连文件一起删", bgHex = "#EF4444", textHex = "#FFFFFF") {
+                buildPillButton(context, tr("连文件一起删", "Delete Task & File"), bgHex = "#EF4444", textHex = "#FFFFFF") {
                     onDeleteWithFile()
                     session.dismiss()
                 },
@@ -2103,14 +2625,14 @@ object BrowserSheets {
                 setPadding(0, dp(8, context), 0, 0)
             }
             secondRow.addView(
-                buildPillButton(context, "仅移除记录", bgHex = "#EEF2F6", textHex = "#334155") {
+                buildPillButton(context, tr("仅移除记录", "Remove Record Only"), bgHex = "#EEF2F6", textHex = "#334155") {
                     onRemoveRecordOnly()
                     session.dismiss()
                 },
                 LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f).apply { rightMargin = dp(8, context) }
             )
             secondRow.addView(
-                buildPillButton(context, "取消", bgHex = "#F8FAFC", textHex = "#64748B") {
+                buildPillButton(context, tr("取消", "Cancel"), bgHex = "#F8FAFC", textHex = "#64748B") {
                     session.dismiss()
                 },
                 LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f)
@@ -2133,7 +2655,7 @@ object BrowserSheets {
                 orientation = LinearLayout.VERTICAL
                 setPadding(0, 0, 0, dp(12, context))
             }
-            outer.addView(buildPopoverHeader(context, session, title = "该清晰度已下载"))
+            outer.addView(buildPopoverHeader(context, session, title = tr("该清晰度已下载", "Already Downloaded")))
             outer.addView(View(context).apply {
                 setBackgroundColor(Color.parseColor("#F1F4F8"))
             }, LinearLayout.LayoutParams(MATCH_PARENT, dp(1, context)))
@@ -2143,13 +2665,13 @@ object BrowserSheets {
                 setPadding(dp(14, context), dp(12, context), dp(14, context), 0)
             }
             body.addView(TextView(context).apply {
-                text = "本地已存在：\n$fileName\n\n是否直接打开播放，还是重新下载覆盖？"
+                text = tr("本地已存在：\n$fileName\n\n是否直接打开播放，还是重新下载覆盖？", "File already exists:\n$fileName\n\nPlay it directly or download again?")
                 setTextColor(Color.parseColor("#334155"))
                 setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.4f)
             })
 
             body.addView(
-                buildPillButton(context, "直接播放", bgHex = "#18B368", textHex = "#FFFFFF") {
+                buildPillButton(context, tr("直接播放", "Play Existing"), bgHex = "#18B368", textHex = "#FFFFFF") {
                     session.dismiss()
                     onPlayExisting()
                 },
@@ -2160,14 +2682,14 @@ object BrowserSheets {
                 setPadding(0, dp(8, context), 0, 0)
             }
             secondRow.addView(
-                buildPillButton(context, "重新下载", bgHex = "#EEF2F6", textHex = "#334155") {
+                buildPillButton(context, tr("重新下载", "Re-download"), bgHex = "#EEF2F6", textHex = "#334155") {
                     session.dismiss()
                     onRedownload()
                 },
                 LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f).apply { rightMargin = dp(8, context) }
             )
             secondRow.addView(
-                buildPillButton(context, "取消", bgHex = "#F8FAFC", textHex = "#64748B") {
+                buildPillButton(context, tr("取消", "Cancel"), bgHex = "#F8FAFC", textHex = "#64748B") {
                     session.dismiss()
                 },
                 LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f)
@@ -2190,8 +2712,8 @@ object BrowserSheets {
                 session = session,
                 title = title,
                 initialValue = initialValue,
-                hintText = "输入新名称",
-                confirmLabel = "确定"
+                hintText = tr("输入新名称", "Enter new name"),
+                confirmLabel = tr("确定", "OK")
             ) { newVal ->
                 onSaved(newVal)
                 session.dismiss()
@@ -2223,7 +2745,7 @@ object BrowserSheets {
                 orientation = LinearLayout.VERTICAL
                 setPadding(0, 0, 0, dp(10, context))
             }
-            outer.addView(buildPopoverHeader(context, session, title = "视频显示范围"))
+            outer.addView(buildPopoverHeader(context, session, title = tr("视频显示范围", "Video Scope")))
             outer.addView(View(context).apply {
                 setBackgroundColor(Color.parseColor("#F1F4F8"))
             }, LinearLayout.LayoutParams(MATCH_PARENT, dp(1, context)).apply {
@@ -2299,8 +2821,8 @@ object BrowserSheets {
                     icon = SheetIconKind.STREAM_MUX,
                     iconTint = "#18B368",
                     iconBg = "#E6F8EE",
-                    title = "FastVideo 下载",
-                    subtitle = "仅显示本应用默认下载目录中的视频",
+                    title = tr("FastVideo 下载", "FastVideo Downloads"),
+                    subtitle = tr("仅显示本应用默认下载目录中的视频", "Only videos in FastVideo download folder"),
                     selected = (mode == "downloaded")
                 ) {
                     onSelectDownloaded()
@@ -2309,16 +2831,16 @@ object BrowserSheets {
             )
 
             val allSubText = if (allBuckets.isEmpty()) {
-                "扫描并汇总设备与外接存储中的视频"
+                tr("扫描并汇总设备与外接存储中的视频", "All videos across device & USB storage")
             } else {
-                "汇总已启用目录（已启用 ${enabledBuckets.size}/${allBuckets.size} 个目录）"
+                tr("汇总已启用目录（已启用 ${enabledBuckets.size}/${allBuckets.size} 个目录）", "Enabled folders (${enabledBuckets.size}/${allBuckets.size} active)")
             }
             body.addView(
                 scopeMainOption(
                     icon = SheetIconKind.FOLDER,
                     iconTint = "#2563EB",
                     iconBg = "#DBEAFE",
-                    title = "所有视频",
+                    title = tr("所有视频", "All Videos"),
                     subtitle = allSubText,
                     selected = (mode == "all_enabled")
                 ) {
@@ -2334,14 +2856,14 @@ object BrowserSheets {
                 setPadding(dp(2, context), dp(10, context), dp(2, context), dp(6, context))
             }
             folderHeaderRow.addView(TextView(context).apply {
-                text = "按文件夹查看 (${enabledBuckets.size})"
+                text = tr("按文件夹查看 (${enabledBuckets.size})", "Folders (${enabledBuckets.size})")
                 setTextColor(Color.parseColor("#6F767E"))
                 setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
                 typeface = Typeface.DEFAULT_BOLD
             }, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
 
             val btnManageFolders = TextView(context).apply {
-                text = "管理/隐藏目录 (${allBuckets.size}) ›"
+                text = tr("管理/隐藏目录 (${allBuckets.size}) ›", "Manage (${allBuckets.size}) ›")
                 setTextColor(Color.parseColor("#18B368"))
                 setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
                 typeface = Typeface.DEFAULT_BOLD
@@ -2354,7 +2876,7 @@ object BrowserSheets {
                 isFocusable = true
                 setOnClickListener {
                     if (allBuckets.isEmpty()) {
-                        Toast.makeText(context, "暂未扫描到本地视频文件夹", Toast.LENGTH_SHORT).show()
+                        Toast.makeText(context, tr("暂未扫描到本地视频文件夹", "No video folders found"), Toast.LENGTH_SHORT).show()
                     } else {
                         session.push(356) { sub ->
                             buildManageVideoFoldersView(
@@ -2382,9 +2904,9 @@ object BrowserSheets {
             if (enabledBuckets.isEmpty()) {
                 folderCol.addView(TextView(context).apply {
                     text = if (allBuckets.isEmpty()) {
-                        "设备中暂无视频文件夹"
+                        tr("设备中暂无视频文件夹", "No video folders on device")
                     } else {
-                        "全部目录均已隐藏，点击右上角「管理/隐藏目录」勾选恢复"
+                        tr("全部目录均已隐藏，点击右上角「管理/隐藏目录」勾选恢复", "All folders hidden · Tap Manage above to restore")
                     }
                     setTextColor(Color.parseColor("#8A9099"))
                     setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.2f)
@@ -2440,7 +2962,7 @@ object BrowserSheets {
                     row.addView(textCol, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
 
                     row.addView(TextView(context).apply {
-                        text = "${bucket.videos.size} 部"
+                        text = tr("${bucket.videos.size} 部", "${bucket.videos.size}")
                         setTextColor(Color.parseColor("#18B368"))
                         setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
                         typeface = Typeface.DEFAULT_BOLD
@@ -2485,7 +3007,7 @@ object BrowserSheets {
         val headerView = buildPopoverHeader(
             context = context,
             session = session,
-            title = "显示/隐藏文件夹",
+            title = tr("显示/隐藏文件夹", "Show / Hide Folders"),
             badgeText = "${allBuckets.size - workingHidden.size}/${allBuckets.size}"
         )
         outer.addView(headerView)
@@ -2500,7 +3022,7 @@ object BrowserSheets {
             setPadding(dp(14, context), dp(8, context), dp(12, context), dp(6, context))
         }
         val tvBatchSummary = TextView(context).apply {
-            text = "已勾选 ${allBuckets.size - workingHidden.size} 个，隐藏 ${workingHidden.size} 个"
+            text = tr("已勾选 ${allBuckets.size - workingHidden.size} 个，隐藏 ${workingHidden.size} 个", "${allBuckets.size - workingHidden.size} shown · ${workingHidden.size} hidden")
             setTextColor(Color.parseColor("#6F767E"))
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
         }
@@ -2511,7 +3033,7 @@ object BrowserSheets {
             val enabledCnt = allBuckets.count { it.canonicalPath !in workingHidden }
             val hiddenCnt = allBuckets.size - enabledCnt
             (headerView.getChildAt(2) as? TextView)?.text = "$enabledCnt/${allBuckets.size}"
-            tvBatchSummary.text = "已勾选 $enabledCnt 个，隐藏 $hiddenCnt 个"
+            tvBatchSummary.text = tr("已勾选 $enabledCnt 个，隐藏 $hiddenCnt 个", "$enabledCnt shown · $hiddenCnt hidden")
             rowUpdaters.forEach { it.invoke() }
         }
 
@@ -2532,11 +3054,11 @@ object BrowserSheets {
             }
         }
 
-        batchRow.addView(miniBatchBtn("全选") {
+        batchRow.addView(miniBatchBtn(tr("全选", "Show All")) {
             workingHidden.clear()
             refreshAllStates()
         })
-        batchRow.addView(miniBatchBtn("全隐藏") {
+        batchRow.addView(miniBatchBtn(tr("全隐藏", "Hide All")) {
             allBuckets.forEach { workingHidden.add(it.canonicalPath) }
             refreshAllStates()
         }, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply {
@@ -2585,7 +3107,7 @@ object BrowserSheets {
                 ellipsize = TextUtils.TruncateAt.END
             }
             val tvSub = TextView(context).apply {
-                text = "${bucket.displayPath} · ${bucket.videos.size} 部 (${StoragePaths.formatBytes(bucket.totalBytes)})"
+                text = tr("${bucket.displayPath} · ${bucket.videos.size} 部 (${StoragePaths.formatBytes(bucket.totalBytes)})", "${bucket.displayPath} · ${bucket.videos.size} (${StoragePaths.formatBytes(bucket.totalBytes)})")
                 setTextColor(Color.parseColor("#7A828C"))
                 setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.8f)
                 maxLines = 1
@@ -2596,7 +3118,7 @@ object BrowserSheets {
             textCol.addView(tvSub)
 
             val tvHiddenBadge = TextView(context).apply {
-                text = "已隐藏"
+                text = tr("已隐藏", "Hidden")
                 setTextColor(Color.parseColor("#94A3B8"))
                 setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f)
                 typeface = Typeface.DEFAULT_BOLD
@@ -2648,10 +3170,10 @@ object BrowserSheets {
             orientation = LinearLayout.HORIZONTAL
             setPadding(dp(12, context), dp(10, context), dp(12, context), 0)
         }
-        val btnCancel = buildPillButton(context, "取消", bgHex = "#F1F3F6", textHex = "#475569") {
+        val btnCancel = buildPillButton(context, tr("取消", "Cancel"), bgHex = "#F1F3F6", textHex = "#475569") {
             session.pop()
         }
-        val btnSave = buildPillButton(context, "保存并查看", bgHex = "#18B368", textHex = "#FFFFFF") {
+        val btnSave = buildPillButton(context, tr("保存并查看", "Apply"), bgHex = "#18B368", textHex = "#FFFFFF") {
             onApply(workingHidden.toSet())
         }
         footerRow.addView(btnCancel, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f).apply {
@@ -2693,7 +3215,7 @@ object BrowserSheets {
             orientation = LinearLayout.HORIZONTAL
             setPadding(0, dp(16, context), 0, 0)
         }
-        val btnCancel = buildPillButton(context, "取消", bgHex = "#F1F3F6", textHex = "#475569") {
+        val btnCancel = buildPillButton(context, tr("取消", "Cancel"), bgHex = "#F1F3F6", textHex = "#475569") {
             session.pop()
         }
         val btnDanger = buildPillButton(context, confirmLabel, bgHex = "#EF4444", textHex = "#FFFFFF") {
@@ -3192,6 +3714,41 @@ object BrowserSheets {
                         path.moveTo(cx - dpF(5.4f), cy + dpF(0.4f))
                         path.lineTo(cx - dpF(1.4f), cy + dpF(4.4f))
                         path.lineTo(cx + dpF(5.8f), cy - dpF(3.8f))
+                        canvas.drawPath(path, stroke)
+                    }
+                    SheetIconKind.INFO_CIRCLE -> {
+                        canvas.drawCircle(cx, cy, dpF(6.5f), stroke)
+                        canvas.drawCircle(cx, cy - dpF(3.1f), dpF(1.05f), fill)
+                        canvas.drawLine(cx, cy - dpF(0.5f), cx, cy + dpF(3.8f), stroke)
+                    }
+                    SheetIconKind.SHARE_NODES -> {
+                        val lx = cx - dpF(4.2f)
+                        val ly = cy
+                        val rx = cx + dpF(3.8f)
+                        val ty = cy - dpF(4.4f)
+                        val by = cy + dpF(4.4f)
+                        val rNode = dpF(2.1f)
+                        canvas.drawLine(lx + dpF(1.6f), ly - dpF(0.9f), rx - dpF(1.6f), ty + dpF(0.9f), stroke)
+                        canvas.drawLine(lx + dpF(1.6f), ly + dpF(0.9f), rx - dpF(1.6f), by - dpF(0.9f), stroke)
+                        canvas.drawCircle(lx, ly, rNode, stroke)
+                        canvas.drawCircle(rx, ty, rNode, stroke)
+                        canvas.drawCircle(rx, by, rNode, stroke)
+                    }
+                    SheetIconKind.GLOBE_LANG -> {
+                        val r = dpF(6.5f)
+                        canvas.drawCircle(cx, cy, r, stroke)
+                        rect.set(cx - dpF(3.1f), cy - r, cx + dpF(3.1f), cy + r)
+                        canvas.drawOval(rect, stroke)
+                        canvas.drawLine(cx - r, cy, cx + r, cy, stroke)
+                    }
+                    SheetIconKind.UPDATE_SYNC -> {
+                        rect.set(cx - dpF(6.2f), cy - dpF(6.2f), cx + dpF(6.2f), cy + dpF(6.2f))
+                        canvas.drawArc(rect, -135f, 270f, false, stroke)
+                        canvas.drawLine(cx, cy - dpF(3.2f), cx, cy + dpF(2.8f), stroke)
+                        path.reset()
+                        path.moveTo(cx - dpF(2.6f), cy + dpF(0.4f))
+                        path.lineTo(cx, cy + dpF(3.0f))
+                        path.lineTo(cx + dpF(2.6f), cy + dpF(0.4f))
                         canvas.drawPath(path, stroke)
                     }
                 }

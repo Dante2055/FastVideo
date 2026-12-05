@@ -15,6 +15,7 @@ import com.jinbit.fastvideo.model.DownloadTask
 import com.jinbit.fastvideo.model.StoragePaths
 import com.jinbit.fastvideo.model.TaskStatus
 import com.jinbit.fastvideo.ui.MainActivity
+import com.jinbit.fastvideo.ui.tr
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -67,7 +68,7 @@ class DownloadService : Service() {
         val initThreads = DownloadRepository.threadCount.value
         promoteForeground(
             initialTask.title,
-            if (initThreads <= 1) "正在建立单线程顺序连接..." else "正在建立多线程高速连接..."
+            if (initThreads <= 1) tr("正在建立单线程顺序连接...", "Connecting (1 thread)...") else tr("正在建立多线程高速连接...", "Connecting ($initThreads threads)...")
         )
 
         val job = scope.launch {
@@ -185,7 +186,7 @@ class DownloadService : Service() {
                         status = TaskStatus.FAILED,
                         speedBytesPerSec = 0L,
                         statusHint = "",
-                        errorMessage = t.message?.takeIf { it.isNotBlank() } ?: "下载中断 (${t.javaClass.simpleName})"
+                        errorMessage = t.message?.takeIf { it.isNotBlank() } ?: tr("下载中断 (${t.javaClass.simpleName})", "Download interrupted (${t.javaClass.simpleName})")
                     )
                 }
             } finally {

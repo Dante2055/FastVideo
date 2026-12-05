@@ -26,6 +26,7 @@ import com.jinbit.fastvideo.model.DownloadTask
 import com.jinbit.fastvideo.net.HttpClients
 import com.jinbit.fastvideo.net.MpegTsSanitizer
 import com.jinbit.fastvideo.sniffer.HlsSniffer
+import com.jinbit.fastvideo.ui.tr
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
@@ -473,7 +474,7 @@ object HlsMuxDownloader {
                     return curEpoch
                 }
                 val sec = ((remain + 999L) / 1000L).coerceAtLeast(1L)
-                onCooldownHint("触发风控，${sec}秒后自动 1 线程探路续传 (第${round}/3轮)...")
+                onCooldownHint(tr("触发风控，${sec}秒后自动 1 线程探路续传 (第${round}/3轮)...", "Rate limited, retrying in ${sec}s (${round}/3)..."))
                 delay(minOf(500L, remain))
             }
         }
@@ -502,7 +503,7 @@ object HlsMuxDownloader {
                 val waitMs = maxOf(baseWait, retryAfterMs ?: 0L)
                 cooldownUntilMs = SystemClock.elapsedRealtime() + waitMs
                 val sec = (waitMs / 1000L).coerceAtLeast(1L)
-                onCooldownHint("触发风控，${sec}秒后自动 1 线程探路续传 (第${failedRounds}/3轮)...")
+                onCooldownHint(tr("触发风控，${sec}秒后自动 1 线程探路续传 (第${failedRounds}/3轮)...", "Rate limited, retrying in ${sec}s (${failedRounds}/3)..."))
                 return true
             }
         }
@@ -523,7 +524,7 @@ object HlsMuxDownloader {
                 }
             }
             if (clearHint) {
-                onCooldownHint(if (healedOnce) "已自愈恢复 · 稳妥低并发续传中" else "")
+                onCooldownHint(if (healedOnce) tr("已自愈恢复 · 稳妥低并发续传中", "Recovered · resuming at low concurrency") else "")
             }
         }
     }
@@ -940,14 +941,14 @@ object HlsMuxDownloader {
                     emitProgress(0L, isMuxing = false)
                 } else {
                     audioRawDone.delete()
-                    activeHint.set("正在同步独立音频流...")
+                    activeHint.set(tr("正在同步独立音频流...", "Syncing separate audio track..."))
                     emitProgress(0L, isMuxing = false)
                     fetchTrackToContinuousContainer("aseg", audioInitUrl, audioSegments, audioRawFile)
                     audioRawDone.writeText("1")
                 }
             }
 
-            activeHint.set("正在无损混流封装音视频 MP4...")
+            activeHint.set(tr("正在无损混流封装音视频 MP4...", "Remuxing audio & video into MP4..."))
             emitProgress(0L, isMuxing = true)
 
             remuxTracksToStandardMp4(
@@ -1664,7 +1665,7 @@ object HlsMuxDownloader {
 
             // Phase 2: All 64-segment packs are ready! Mux pack-by-pack with whole-pack fast path,
             // per-segment offset fallback + single-segment network rescue, and progressive pack deletion.
-            activeHint.set("分卷已全部就绪，正在按卷高速合成 MP4...")
+            activeHint.set(tr("分卷已全部就绪，正在按卷高速合成 MP4...", "Muxing packed segments into MP4..."))
             emitProgress(0L, isMuxing = true)
 
             val resultFile = withContext(Dispatchers.IO) {
@@ -1706,7 +1707,7 @@ object HlsMuxDownloader {
                     skipA: Long
                 ): MuxOutcome {
                     val spec = segments[segIdx]
-                    activeHint.set("分片 #$segIdx 损坏，正在定点重拉补救...")
+                    activeHint.set(tr("分片 #$segIdx 损坏，正在定点重拉补救...", "Repairing segment #$segIdx..."))
                     emitProgress(0L, isMuxing = true)
                     val rescueFile = File(workDir, "rescue_$segIdx.ts")
                     return try {
@@ -2032,7 +2033,7 @@ object HlsMuxDownloader {
                         }
 
                         val muxPct = ((pEnd) * 100) / totalSegs
-                        activeHint.set("正在按卷高速封装 MP4 ($muxPct%)...")
+                        activeHint.set(tr("正在按卷高速封装 MP4 ($muxPct%)...", "Muxing MP4 ($muxPct%)..."))
                         emitProgress(0L, isMuxing = true)
                     }
 
@@ -2842,7 +2843,7 @@ object HlsMuxDownloader {
                     while (remain > 0L) {
                         currentCoroutineContext().ensureActive()
                         val sec = ((remain + 999L) / 1000L).coerceAtLeast(1L)
-                        callback.onProgress(0, 0, existing, task.totalBytes, 0L, "连接受限，${sec}秒后断点续传 (${round}/3)...")
+                        callback.onProgress(0, 0, existing, task.totalBytes, 0L, tr("连接受限，${sec}秒后断点续传 (${round}/3)...", "Throttled, resuming in ${sec}s (${round}/3)..."))
                         val step = minOf(500L, remain)
                         delay(step)
                         remain -= step
